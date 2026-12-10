@@ -2,11 +2,14 @@ package transport
 
 import (
 	"context"
+	"log/slog"
 	"net"
 	"net/netip"
 	"sync"
 	"time"
 )
+
+var configureAcceptedTCP = ConfigureTCP
 
 // ListenTCP retains owned listeners while allowing outgoing TCP connections
 // from its source port. This is required for TCP mapping discovery and punching.
@@ -38,15 +41,32 @@ type TCP struct {
 }
 
 func (t *TCP) Accept() (net.Conn, error) {
-	conn, err := t.Listener.Accept()
-	if err != nil {
-		return nil, err
+	backoff := 5 * time.Millisecond
+	for {
+		conn, err := t.Listener.Accept()
+		if err != nil {
+			if IsTransientAcceptError(err) {
+				slog.Warn("transient TCP accept error", "listen", t.Addr(), "error", err)
+				timer := time.NewTimer(backoff)
+				select {
+				case <-timer.C:
+				case <-t.done:
+					timer.Stop()
+					return nil, net.ErrClosed
+				}
+				backoff = min(backoff*2, time.Second)
+				continue
+			}
+			return nil, err
+		}
+		backoff = 5 * time.Millisecond
+		if err = configureAcceptedTCP(conn); err != nil {
+			slog.Warn("failed to configure accepted TCP connection", "remote", conn.RemoteAddr(), "error", err)
+			conn.Close()
+			continue
+		}
+		return conn, nil
 	}
-	if err = ConfigureTCP(conn); err != nil {
-		conn.Close()
-		return nil, err
-	}
-	return conn, nil
 }
 
 func (t *TCP) Close() error {

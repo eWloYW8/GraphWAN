@@ -7,6 +7,7 @@ import (
 	"crypto/ed25519"
 	"crypto/tls"
 	"errors"
+	"log/slog"
 	"net"
 	"net/http"
 	"net/netip"
@@ -317,11 +318,30 @@ func (m *Mesh) secure(cfg *policy, kind model.Transport) secure.Config {
 }
 func (m *Mesh) acceptTCP() {
 	defer m.wg.Done()
+	backoff := 5 * time.Millisecond
 	for {
 		conn, err := m.listener.Accept()
 		if err != nil {
+			if m.ctx.Err() != nil || errors.Is(err, net.ErrClosed) {
+				return
+			}
+			if transport.IsTransientAcceptError(err) {
+				slog.Warn("mesh TCP accept transient error", "error", err)
+				timer := time.NewTimer(backoff)
+				select {
+				case <-timer.C:
+				case <-m.ctx.Done():
+					timer.Stop()
+					return
+				}
+				backoff = min(backoff*2, time.Second)
+				continue
+			}
+			slog.Error("mesh TCP accept loop exited unexpectedly", "error", err)
+			_ = m.listener.Close()
 			return
 		}
+		backoff = 5 * time.Millisecond
 		m.classify(conn)
 	}
 }
@@ -330,6 +350,9 @@ func (m *Mesh) acceptUDP() {
 	for {
 		conn, err := m.udp.Accept(m.ctx)
 		if err != nil {
+			if m.ctx.Err() == nil && !errors.Is(err, net.ErrClosed) && !errors.Is(err, context.Canceled) {
+				slog.Error("mesh UDP accept loop exited unexpectedly", "error", err)
+			}
 			return
 		}
 		m.accept(conn, model.UDP)
@@ -340,6 +363,9 @@ func (m *Mesh) acceptQUIC() {
 	for {
 		conn, err := m.quic.Accept(m.ctx)
 		if err != nil {
+			if m.ctx.Err() == nil && !errors.Is(err, net.ErrClosed) && !errors.Is(err, context.Canceled) {
+				slog.Error("mesh QUIC accept loop exited unexpectedly", "error", err)
+			}
 			return
 		}
 		m.accept(conn, model.QUIC)

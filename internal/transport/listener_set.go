@@ -1,8 +1,10 @@
 package transport
 
 import (
+	"log/slog"
 	"net"
 	"sync"
+	"time"
 )
 
 // At most one accepted connection per listener waits for the caller. Close
@@ -24,12 +26,31 @@ func mergeListeners(listeners []net.Listener) net.Listener {
 	for _, listener := range listeners {
 		go func() {
 			defer s.wg.Done()
+			backoff := 5 * time.Millisecond
 			for {
 				conn, err := listener.Accept()
 				if err != nil {
+					if IsTransientAcceptError(err) {
+						slog.Warn("transient TCP accept error", "listen", listener.Addr(), "error", err)
+						timer := time.NewTimer(backoff)
+						select {
+						case <-timer.C:
+						case <-s.done:
+							timer.Stop()
+							return
+						}
+						backoff = min(backoff*2, time.Second)
+						continue
+					}
+					select {
+					case <-s.done:
+					default:
+						slog.Error("TCP listener stopped accepting", "listen", listener.Addr(), "error", err)
+					}
 					s.stop()
 					return
 				}
+				backoff = 5 * time.Millisecond
 				select {
 				case s.accepted <- conn:
 				case <-s.done:

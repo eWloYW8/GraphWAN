@@ -5,6 +5,7 @@ import (
 	"context"
 	"crypto/tls"
 	"errors"
+	"log/slog"
 	"net"
 	"net/http"
 	"strings"
@@ -97,14 +98,29 @@ func (s *Server) Serve() error {
 		s.wg.Add(1)
 		go func() { defer s.wg.Done(); serve(); s.Close() }()
 	}
+	backoff := 5 * time.Millisecond
 	for {
 		c, err := s.listener.Accept()
 		if err != nil {
+			if transport.IsTransientAcceptError(err) {
+				slog.Warn("controller TCP accept transient error", "error", err)
+				timer := time.NewTimer(backoff)
+				select {
+				case <-timer.C:
+				case <-s.plain.done:
+					timer.Stop()
+					return net.ErrClosed
+				}
+				backoff = min(backoff*2, time.Second)
+				continue
+			}
 			return err
 		}
+		backoff = 5 * time.Millisecond
 		if err := transport.ConfigureTCP(c); err != nil {
+			slog.Warn("failed to configure accepted controller TCP connection", "remote", c.RemoteAddr(), "error", err)
 			c.Close()
-			return err
+			continue
 		}
 		select {
 		case s.pending <- struct{}{}:
