@@ -40,7 +40,13 @@ func (m *Mesh) handoffGRPC(ctx context.Context, conn net.Conn) bool {
 	// transports. Cancel these sockets ourselves, including ones not registered
 	// yet, so an incomplete HTTP/2 preface cannot delay Agent shutdown.
 	stop := context.AfterFunc(m.ctx, func() { conn.Close() })
-	admission := &grpcAdmission{authenticate: sync.OnceFunc(func() { <-m.grpcSlots })}
+	// Close unauthenticated gRPC transports even if the client resets
+	// MaxConnectionIdle via rejected streams; Authenticated stops the timer.
+	unauthTimer := time.AfterFunc(15*time.Second, func() { conn.Close() })
+	admission := &grpcAdmission{authenticate: sync.OnceFunc(func() {
+		unauthTimer.Stop()
+		<-m.grpcSlots
+	})}
 	k := grpcConnectionKey{conn.LocalAddr().String(), conn.RemoteAddr().String()}
 	m.mu.Lock()
 	m.grpcAdmissions[k] = admission
@@ -101,7 +107,7 @@ func (m *Mesh) acceptGRPC(_ any, stream grpc.ServerStream) error {
 	if err := stream.SendHeader(metadata.Pairs("graphwan-protocol", transport.GRPCProtocol)); err != nil {
 		return err
 	}
-	m.accept(&admittedGRPC{GRPC: conn, admission: admission}, model.GRPC)
+	m.accept(&admittedGRPC{GRPC: conn, admission: admission}, model.GRPC, false)
 	// Returning tears down this RPC and interrupts any blocked SendMsg/RecvMsg.
 	// The Link's receive loop lives independently of the gRPC handler goroutine.
 	select {

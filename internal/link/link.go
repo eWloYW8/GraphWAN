@@ -96,6 +96,7 @@ type Link struct {
 	selection                     chan Selection
 	retirements                   chan Retirement
 	pathEnabled, pathAcknowledged bool
+	pathResponder                 bool
 	observedLocal                 string
 	lastPath                      time.Time
 	// Odd generations permit data; changing generations invalidates queued data.
@@ -110,6 +111,7 @@ type Link struct {
 	lastPong        time.Time
 	lastPing        time.Time
 	probeSince      time.Time
+	timedOut        bool
 	lastTraffic     time.Time
 	sampledRX       uint64
 	sampledTX       uint64
@@ -137,6 +139,7 @@ func New(parent context.Context, channel Channel, info Info, options Options) (*
 	ctx, cancel := context.WithCancel(parent)
 	l := &Link{channel: channel, info: info, options: options, ctx: ctx, cancel: cancel, done: make(chan struct{}), dataReady: make(chan struct{}, 1), selection: make(chan Selection, 8), control: make(chan []byte, 8), packets: make(chan []byte, queueSize), pending: map[uint64]time.Time{}}
 	l.pathEnabled = options.PathExchange
+	l.pathResponder = options.PathExchange
 	l.retirements = make(chan Retirement, 8)
 	if _, ok := channel.(interface {
 		ReceiveOwnedBatch(context.Context) ([]*packetbuf.Buffer, error)
@@ -310,7 +313,14 @@ func (l *Link) healthy() bool {
 // Healthy avoids allocating formatted telemetry during connection maintenance.
 func (l *Link) Healthy() bool { return l.healthy() }
 func (l *Link) healthyLocked(now time.Time) bool {
-	return l.ctx.Err() == nil && !l.lastPong.IsZero() && (l.probeSince.IsZero() || now.Sub(l.probeSince) < l.options.Timeout)
+	if l.ctx.Err() != nil || l.lastPong.IsZero() || l.timedOut {
+		return false
+	}
+	if !l.probeSince.IsZero() && now.Sub(l.probeSince) >= l.options.Timeout {
+		l.timedOut = true
+		return false
+	}
+	return true
 }
 func (l *Link) Stats() model.LinkStatus {
 	l.mu.Lock()
@@ -385,6 +395,12 @@ func (l *Link) readLoop() {
 			return
 		}
 		switch raw[0] {
+		case 0:
+			// Ignore late duplicate link introductions or introduction ACKs on
+			// unreliable transports once the Link is active.
+			if len(raw) > 256 {
+				return
+			}
 		case pathMessage, retireMessage, retiredMessage:
 			if !l.handlePathControl(raw) {
 				return
@@ -541,6 +557,10 @@ func (l *Link) healthLoop() {
 func (l *Link) recordPong(nonce uint64, now time.Time) {
 	l.mu.Lock()
 	defer l.mu.Unlock()
+	if l.timedOut || !l.probeSince.IsZero() && now.Sub(l.probeSince) >= l.options.Timeout {
+		l.timedOut = true
+		return
+	}
 	if sent, ok := l.pending[nonce]; ok {
 		sample := now.Sub(sent)
 		if l.rtt == 0 {
@@ -585,7 +605,8 @@ func (l *Link) heartbeat(now time.Time) bool {
 			l.lost++
 		}
 	}
-	if !l.probeSince.IsZero() && now.Sub(l.probeSince) >= l.options.Timeout {
+	if l.timedOut || !l.probeSince.IsZero() && now.Sub(l.probeSince) >= l.options.Timeout {
+		l.timedOut = true
 		return false
 	}
 	l.sampleTrafficLocked(now)

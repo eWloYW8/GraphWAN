@@ -92,6 +92,7 @@ func (c *Channel) Created() time.Time   { return c.session.Created() }
 func (c *Channel) Close() error         { return c.conn.Close() }
 func (c *Channel) LocalAddr() net.Addr  { return c.conn.LocalAddr() }
 func (c *Channel) RemoteAddr() net.Addr { return c.conn.RemoteAddr() }
+func (c *Channel) Unreliable() bool     { return c.unreliable }
 
 // Resolve authorizes the exact incoming Network/Edge/Node tuple and returns its
 // configured identities. Never construct that policy solely from the Hello.
@@ -120,7 +121,7 @@ func Dial(parent context.Context, conn transport.Conn, config secure.Config) (ch
 		return nil, err
 	}
 	unreliable := isDatagram(conn)
-	reply, err := exchange(ctx, conn, unreliable, request, replyKind, nil)
+	reply, err := exchange(ctx, conn, unreliable, unreliable, request, replyKind, nil)
 	if err != nil {
 		return nil, err
 	}
@@ -135,7 +136,7 @@ func Dial(parent context.Context, conn transport.Conn, config secure.Config) (ch
 		return nil, errors.New("incomplete peer handshake")
 	}
 	finish = append([]byte{finishKind}, finish...)
-	ready, err := exchange(ctx, conn, unreliable, finish, readyKind, reply)
+	ready, err := exchange(ctx, conn, unreliable, unreliable, finish, readyKind, reply)
 	if err != nil {
 		return nil, err
 	}
@@ -190,7 +191,9 @@ func Accept(parent context.Context, conn transport.Conn, kind model.Transport, r
 	}
 	reply = append([]byte{replyKind}, reply...)
 	unreliable := isDatagram(conn)
-	finish, err := exchange(ctx, conn, unreliable, reply, finishKind, first)
+	// The initiator drives UDP retransmission; never timer-retransmit replies
+	// to an unverified source address.
+	finish, err := exchange(ctx, conn, unreliable, false, reply, finishKind, first)
 	if err != nil {
 		return nil, err
 	}
@@ -213,14 +216,14 @@ func Accept(parent context.Context, conn transport.Conn, kind model.Transport, r
 	return &Channel{conn: conn, session: session, unreliable: unreliable, repeatRequest: finish, repeatResponse: ready, ignore: [][]byte{first}}, nil
 }
 
-func exchange(ctx context.Context, conn transport.Conn, unreliable bool, out []byte, want byte, duplicate []byte) ([]byte, error) {
+func exchange(ctx context.Context, conn transport.Conn, unreliable, retransmit bool, out []byte, want byte, duplicate []byte) ([]byte, error) {
 	if err := conn.Send(ctx, out); err != nil {
 		return nil, err
 	}
 	for {
 		readCtx := ctx
 		cancel := func() {}
-		if unreliable {
+		if retransmit {
 			readCtx, cancel = context.WithTimeout(ctx, retransmitInterval)
 		}
 		raw, err := conn.Receive(readCtx)
@@ -229,7 +232,7 @@ func exchange(ctx context.Context, conn transport.Conn, unreliable bool, out []b
 			if ctx.Err() != nil {
 				return nil, ctx.Err()
 			}
-			if unreliable && errors.Is(err, context.DeadlineExceeded) {
+			if retransmit && errors.Is(err, context.DeadlineExceeded) {
 				if err := conn.Send(ctx, out); err != nil {
 					return nil, err
 				}

@@ -4,14 +4,18 @@ package wgaccess
 
 import (
 	"context"
+	"errors"
 	"net"
 	"os"
 	"sync"
+	"sync/atomic"
 
 	"github.com/eWloYW8/GraphWAN/internal/model"
 	"github.com/eWloYW8/GraphWAN/internal/packetbuf"
 	"golang.zx2c4.com/wireguard/tun"
 )
+
+var errQueueFull = errors.New("wireguard TUN queue full")
 
 type memoryTUN struct {
 	mtu      int
@@ -20,6 +24,7 @@ type memoryTUN struct {
 	outgoing *packetbuf.Queue
 	events   chan tun.Event
 	once     sync.Once
+	closed   atomic.Bool
 }
 
 func newTUN(mtu int, network model.ID, receive func(model.ID, []byte)) *memoryTUN {
@@ -31,7 +36,7 @@ func (t *memoryTUN) MTU() (int, error)        { return t.mtu, nil }
 func (t *memoryTUN) BatchSize() int           { return 1 }
 func (t *memoryTUN) Events() <-chan tun.Event { return t.events }
 func (t *memoryTUN) Close() error {
-	t.once.Do(func() { t.outgoing.Close(); close(t.events) })
+	t.once.Do(func() { t.closed.Store(true); t.outgoing.Close(); close(t.events) })
 	return nil
 }
 func (t *memoryTUN) Read(bufs [][]byte, sizes []int, offset int) (int, error) {
@@ -53,10 +58,16 @@ func (t *memoryTUN) Write(bufs [][]byte, offset int) (int, error) {
 	return len(bufs), nil
 }
 func (t *memoryTUN) send(raw []byte) error {
+	if t.closed.Load() {
+		return net.ErrClosed
+	}
 	b := packetbuf.Get(len(raw))
 	copy(b.Data, raw)
 	if t.outgoing.Put([]*packetbuf.Buffer{b}) != 0 {
-		return net.ErrClosed
+		if t.closed.Load() {
+			return net.ErrClosed
+		}
+		return errQueueFull
 	}
 	return nil
 }

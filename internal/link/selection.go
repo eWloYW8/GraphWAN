@@ -65,13 +65,18 @@ func (e *Edge) advanceLocked(now time.Time) {
 		e.activateLocked(nil, now)
 	}
 	if !s.leader {
+		if e.active == "" && s.confirmed {
+			if target := e.links[s.target]; target != nil && target.healthy() {
+				e.activateLocked(target, now)
+			}
+		}
 		return
 	}
 	best := e.bestLocked(now)
 	if best == nil {
 		return
 	}
-	if best.ID() != s.target {
+	if best.ID() != s.target || (s.confirmed && e.active != best.ID()) {
 		s.sequence++
 		s.target, s.accepted, s.confirmed, s.retry = best.ID(), false, false, time.Time{}
 	}

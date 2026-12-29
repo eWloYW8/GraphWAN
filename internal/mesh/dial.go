@@ -24,6 +24,55 @@ type introduction struct {
 	Endpoint     string `json:"endpoint"`
 	Scope        string `json:"scope,omitempty"`
 	PathExchange bool   `json:"path_exchange,omitempty"`
+	Ack          bool   `json:"ack,omitempty"`
+}
+
+const (
+	introRetransmitInitial = 1 * time.Second
+	introRetransmitMax     = 2 * time.Second
+)
+
+func sendIntroduction(ctx context.Context, channel *peer.Channel, intro introduction) error {
+	encoded, _ := json.Marshal(intro)
+	msg := append([]byte{0}, encoded...)
+	if err := channel.Send(ctx, msg); err != nil {
+		return err
+	}
+	if !channel.Unreliable() {
+		return nil
+	}
+	// On unreliable transports, confirm the responder accepted introduction
+	// before starting Link heartbeats so a dropped or reordered introduction
+	// cannot be superseded by the initial ping. Start at 1s with backoff so
+	// high-RTT WAN links to v0.3.3 peers (no ACK, no case 0:) are not killed
+	// by an early duplicate before the responder's first ping/path arrives.
+	wait := introRetransmitInitial
+	for {
+		readCtx, cancel := context.WithTimeout(ctx, wait)
+		raw, err := channel.Receive(readCtx)
+		cancel()
+		if err != nil {
+			if ctx.Err() != nil {
+				return ctx.Err()
+			}
+			if errors.Is(err, context.DeadlineExceeded) {
+				if err := channel.Send(ctx, msg); err != nil {
+					return err
+				}
+				wait = min(wait*2, introRetransmitMax)
+				continue
+			}
+			return err
+		}
+		if len(raw) == 1 && raw[0] == 0 {
+			return nil
+		}
+		// Any valid responder Link control message (ping or path) also proves
+		// introduction succeeded, preserving compatibility with older peers.
+		if len(raw) > 0 && (raw[0] == 2 || raw[0] == 8) {
+			return nil
+		}
+	}
 }
 
 func receiveIntroduction(ctx context.Context, channel *peer.Channel) (introduction, error) {
@@ -254,12 +303,11 @@ func (g *group) dial(ctx context.Context, candidate link.Candidate) error {
 	if err != nil {
 		return err
 	}
-	intro := introduction{Candidate: candidate.ID, Endpoint: endpointFingerprint(candidate.Endpoint), Scope: link.ScopeIdentity(candidate.Scope), PathExchange: true}
+	intro := introduction{Candidate: candidate.ID, Endpoint: endpointFingerprint(candidate.Endpoint), Scope: link.ScopeIdentity(candidate.Scope), PathExchange: true, Ack: channel.Unreliable()}
 	if candidate.Target.IsValid() {
 		intro.Target = candidate.Target.String()
 	}
-	encoded, _ := json.Marshal(intro)
-	if err := channel.Send(ctx, append([]byte{0}, encoded...)); err != nil {
+	if err := sendIntroduction(ctx, channel, intro); err != nil {
 		channel.Close()
 		return err
 	}

@@ -62,6 +62,7 @@ type Mesh struct {
 	tls            *tls.Config
 	sniffSlots     chan struct{}
 	pending        map[net.Conn]bool
+	pendingIPs     map[netip.Addr]int
 	udp            *transport.UDP
 	quic           *transport.QUICHub
 	receive        Receive
@@ -88,7 +89,7 @@ func New(parent context.Context, identity ed25519.PrivateKey, host string, port 
 		return nil, err
 	}
 	ctx, cancel := context.WithCancel(parent)
-	m := &Mesh{grpcSlots: make(chan struct{}, 512), sniffSlots: make(chan struct{}, 8), pending: map[net.Conn]bool{}, identity: bytes.Clone(identity), ctx: ctx, cancel: cancel, listener: listener, udp: udp, receive: receive, groups: map[key]*group{}, slots: make(chan struct{}, 8), acceptSlots: make(chan struct{}, 8)}
+	m := &Mesh{grpcSlots: make(chan struct{}, 512), sniffSlots: make(chan struct{}, 64), pending: map[net.Conn]bool{}, pendingIPs: map[netip.Addr]int{}, identity: bytes.Clone(identity), ctx: ctx, cancel: cancel, listener: listener, udp: udp, receive: receive, groups: map[key]*group{}, slots: make(chan struct{}, 8), acceptSlots: make(chan struct{}, 64)}
 	if len(batches) > 0 {
 		m.receiveBatch = batches[0]
 	}
@@ -355,7 +356,7 @@ func (m *Mesh) acceptUDP() {
 			}
 			return
 		}
-		m.accept(conn, model.UDP)
+		m.accept(conn, model.UDP, false)
 	}
 }
 func (m *Mesh) acceptQUIC() {
@@ -368,28 +369,78 @@ func (m *Mesh) acceptQUIC() {
 			}
 			return
 		}
-		m.accept(conn, model.QUIC)
+		m.accept(conn, model.QUIC, false)
 	}
 }
-func (m *Mesh) accept(conn transport.Conn, kind model.Transport) {
+
+const maxPendingPerIP = 16
+
+func remoteIP(addr net.Addr) (netip.Addr, bool) {
+	if addr == nil {
+		return netip.Addr{}, false
+	}
+	if ap, err := netip.ParseAddrPort(addr.String()); err == nil {
+		return ap.Addr().Unmap(), true
+	}
+	return netip.Addr{}, false
+}
+
+func (m *Mesh) acquirePendingIPLocked(addr net.Addr) (func(), bool) {
+	ip, ok := remoteIP(addr)
+	if !ok || ip.IsLoopback() {
+		return func() {}, true
+	}
+	if m.pendingIPs == nil {
+		m.pendingIPs = map[netip.Addr]int{}
+	}
+	if m.pendingIPs[ip] >= maxPendingPerIP {
+		return nil, false
+	}
+	m.pendingIPs[ip]++
+	return sync.OnceFunc(func() {
+		m.mu.Lock()
+		if m.pendingIPs[ip] <= 1 {
+			delete(m.pendingIPs, ip)
+		} else {
+			m.pendingIPs[ip]--
+		}
+		m.mu.Unlock()
+	}), true
+}
+
+func (m *Mesh) accept(conn transport.Conn, kind model.Transport, trusted bool) {
+	release := func() {}
 	m.mu.Lock()
 	if m.closed {
 		m.mu.Unlock()
 		conn.Close()
 		return
 	}
-	select {
-	case m.acceptSlots <- struct{}{}:
-	default:
-		m.mu.Unlock()
-		conn.Close()
-		return
+	if !trusted {
+		select {
+		case m.acceptSlots <- struct{}{}:
+		default:
+			m.mu.Unlock()
+			conn.Close()
+			return
+		}
+		releaseIP, ok := m.acquirePendingIPLocked(conn.RemoteAddr())
+		if !ok {
+			<-m.acceptSlots
+			m.mu.Unlock()
+			conn.Close()
+			return
+		}
+		release = func() {
+			<-m.acceptSlots
+			releaseIP()
+		}
 	}
 	m.wg.Add(1)
 	m.mu.Unlock()
 	go func() {
 		defer m.wg.Done()
-		defer func() { <-m.acceptSlots }()
+		defer release()
 		ctx, cancel := context.WithTimeout(m.ctx, 12*time.Second)
 		defer cancel()
 		var selected *group
@@ -454,6 +505,9 @@ func (m *Mesh) accept(conn transport.Conn, kind model.Transport) {
 		if !stillCurrent {
 			channel.Close()
 			return
+		}
+		if introduction.Ack && channel.Unreliable() {
+			_ = channel.Send(ctx, []byte{0})
 		}
 		selected.register(channel, *candidate, introduction.PathExchange)
 	}()

@@ -68,8 +68,15 @@ func interfaceEndpoints(identity []byte, port uint16, interfaces []net.Interface
 			}
 			// This is the owner's zone. Mesh translates it into each dialing
 			// node's local zone; duplicate addresses on different NICs stay distinct.
+			// Interface names containing URL-disallowed zone bytes (e.g. Windows
+			// "Ethernet #2") fall back to the numeric interface index.
 			if ip.Is6() && ip.IsLinkLocalUnicast() {
 				ip = ip.WithZone(iface.Name)
+				probe := url.URL{Scheme: string(model.UDP), Host: net.JoinHostPort(ip.String(), strconv.Itoa(int(port)))}
+				u, err := url.Parse(probe.String())
+				if err != nil || u.Hostname() != ip.String() || (model.Endpoint{ID: "00000000000000000000000000000001", Source: model.Interface, Transport: model.UDP, URL: probe.String()}).Validate() != nil {
+					ip = ip.WithZone(strconv.Itoa(iface.Index))
+				}
 			}
 
 			for _, kind := range []model.Transport{model.UDP, model.TCP} {

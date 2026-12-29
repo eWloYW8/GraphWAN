@@ -6,10 +6,13 @@ import (
 	"github.com/eWloYW8/GraphWAN/internal/link"
 )
 
+const retirementRetention = 2 * time.Minute
+
 type retirement struct {
-	winner string
-	retry  time.Time
-	acked  bool
+	winner  string
+	retry   time.Time
+	acked   bool
+	ackedAt time.Time
 }
 
 func (g *group) candidateConnectedLocked(candidate string) bool {
@@ -42,10 +45,12 @@ func (g *group) deduplicate() {
 			delete(g.suppressed, candidate)
 		}
 	}
+	now := time.Now()
 	for id, state := range g.retiring {
 		// A failed/independently retired loser no longer needs requests. The
-		// follower retains completed records to answer a lost ACK idempotently.
-		if g.links[id] == nil && (!state.acked || cfg.self < cfg.peer.Node.ID) {
+		// follower retains completed records briefly to answer a lost ACK
+		// idempotently without growing across hourly session renewals.
+		if g.links[id] == nil && (!state.acked || cfg.self < cfg.peer.Node.ID || !state.ackedAt.IsZero() && now.Sub(state.ackedAt) >= retirementRetention) {
 			delete(g.retiring, id)
 			g.edge.ForgetReplacement(id)
 			continue
@@ -95,7 +100,6 @@ func (g *group) deduplicate() {
 			g.replaceLocked(l, winner)
 		}
 	}
-	now := time.Now()
 	for id, state := range g.retiring {
 		if state.acked || now.Before(state.retry) || !g.edge.CanRetire(id) {
 			continue
@@ -163,6 +167,7 @@ func (g *group) handleRetirement(winner *link.Link, message link.Retirement) {
 	}
 	g.replaceLocked(old, winner)
 	g.retiring[old.ID()].acked = true
+	g.retiring[old.ID()].ackedAt = time.Now()
 	// Record suppression before acknowledging. A lost ACK is retried on winner;
 	// both sides remember the result even after the redundant UDP session closes.
 	winner.SendRetirement(old.ID(), true)

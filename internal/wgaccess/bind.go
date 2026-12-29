@@ -17,10 +17,21 @@ import (
 
 type endpoint struct {
 	remote  netip.AddrPort
+	mu      sync.Mutex
 	control []byte
 }
 
-func (e *endpoint) ClearSrc()           { e.control = nil }
+func (e *endpoint) ClearSrc() {
+	e.mu.Lock()
+	e.control = nil
+	e.mu.Unlock()
+}
+func (e *endpoint) controlBytes() []byte {
+	e.mu.Lock()
+	control := e.control
+	e.mu.Unlock()
+	return control
+}
 func (e *endpoint) SrcToString() string { return "" }
 func (e *endpoint) DstToString() string { return e.remote.String() }
 func (e *endpoint) DstToBytes() []byte  { b, _ := e.remote.MarshalBinary(); return b }
@@ -84,7 +95,7 @@ func (b *bind) enqueue(raw []byte, remote netip.AddrPort, control []byte) {
 	if b.done == nil {
 		return
 	}
-	p := datagram{packetbuf.Get(len(raw)), &endpoint{remote, append([]byte(nil), control...)}}
+	p := datagram{packetbuf.Get(len(raw)), &endpoint{remote: remote, control: append([]byte(nil), control...)}}
 	copy(p.buffer.Data, raw)
 	select {
 	case b.incoming <- p:
@@ -111,7 +122,7 @@ func (b *bind) Send(bufs [][]byte, ep conn.Endpoint) error {
 			b.hub.recordIndex(binary.LittleEndian.Uint32(raw[4:8]), b.owner)
 		}
 		ctx, cancel := context.WithTimeout(b.hub.ctx, 2*time.Second)
-		err := b.hub.send(ctx, raw, e.remote, e.control)
+		err := b.hub.send(ctx, raw, e.remote, e.controlBytes())
 		cancel()
 		if err != nil {
 			return err

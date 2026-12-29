@@ -240,7 +240,13 @@ func (r *Router) encapsulateSource(ctx context.Context, n *network, raw []byte, 
 		return nil, "", ErrDestination
 	}
 	if destination.id == n.self.ID {
+		if client == nil {
+			return nil, "", ErrDestination
+		}
 		return nil, "", r.deliver(ctx, n.id, raw)
+	}
+	if client != nil && destination.id == client.id {
+		return nil, "", ErrDestination
 	}
 	nextHop, ok := n.routes[destination.id]
 	if !ok {
@@ -364,7 +370,7 @@ func (n *network) owner(ip netip.Addr) *node {
 	if host := n.byAddress[ip]; host != nil {
 		return host
 	}
-	if n.overlay.Contains(ip) || !ip.IsGlobalUnicast() {
+	if ip.Is4In6() || n.overlay.Contains(ip) || !ip.IsGlobalUnicast() {
 		return nil
 	}
 	for _, bits := range n.prefixLengths {

@@ -172,7 +172,7 @@ func (m *Mesh) installPunch(session *transport.PunchMux) bool {
 			if err != nil {
 				return
 			}
-			m.accept(conn, model.TCP)
+			m.accept(conn, model.TCP, true)
 		}
 	}()
 	return true

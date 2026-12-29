@@ -89,7 +89,7 @@ func (l *Link) handlePathControl(raw []byte) bool {
 		}
 		l.observedLocal, l.pathEnabled = observed.String(), true
 		l.pathAcknowledged = l.pathAcknowledged || raw[1] == 1
-		if first || raw[1] == 0 {
+		if first || raw[1] == 0 || l.pathResponder {
 			l.sendPathLocked()
 		}
 		return true

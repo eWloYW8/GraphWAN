@@ -13,7 +13,9 @@ import (
 	"encoding/binary"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"net"
 	"net/netip"
 	"strconv"
 	"strings"
@@ -47,15 +49,17 @@ type indexed struct {
 type networkTable struct{ networks map[model.ID]*network }
 
 type Hub struct {
-	active   atomic.Pointer[networkTable]
-	mu       sync.Mutex
-	ctx      context.Context
-	identity ed25519.PrivateKey
-	port     uint16
-	send     Send
-	receive  func(model.ID, []byte)
-	networks map[model.ID]*network
-	indices  map[uint32][]indexed
+	active    atomic.Pointer[networkTable]
+	mu        sync.Mutex
+	closed    bool
+	lastSweep time.Time
+	ctx       context.Context
+	identity  ed25519.PrivateKey
+	port      uint16
+	send      Send
+	receive   func(model.ID, []byte)
+	networks  map[model.ID]*network
+	indices   map[uint32][]indexed
 }
 
 func New(ctx context.Context, identity ed25519.PrivateKey, port uint16, send Send, receive func(model.ID, []byte)) *Hub {
@@ -64,28 +68,34 @@ func New(ctx context.Context, identity ed25519.PrivateKey, port uint16, send Sen
 func (h *Hub) recordIndex(index uint32, n *network) {
 	h.mu.Lock()
 	defer h.mu.Unlock()
+	if h.closed {
+		return
+	}
 	now := time.Now()
-	for id, values := range h.indices {
-		retained := values[:0]
-		for _, value := range values {
-			if now.Before(value.until) {
-				retained = append(retained, value)
+	if h.lastSweep.IsZero() || now.Sub(h.lastSweep) >= 30*time.Second {
+		h.lastSweep = now
+		for id, values := range h.indices {
+			retained := values[:0]
+			for _, value := range values {
+				if now.Before(value.until) {
+					retained = append(retained, value)
+				}
 			}
-		}
-		if len(retained) == 0 {
-			delete(h.indices, id)
-		} else {
-			h.indices[id] = retained
+			if len(retained) == 0 {
+				delete(h.indices, id)
+			} else {
+				h.indices[id] = retained
+			}
 		}
 	}
 	entries := h.indices[index]
 	for i := range entries {
 		if entries[i].network == n {
-			entries[i].until = time.Now().Add(10 * time.Minute)
+			entries[i].until = now.Add(10 * time.Minute)
 			return
 		}
 	}
-	h.indices[index] = append(entries, indexed{n, time.Now().Add(10 * time.Minute)})
+	h.indices[index] = append(entries, indexed{n, now.Add(10 * time.Minute)})
 }
 func (h *Hub) Receive(raw []byte, remote netip.AddrPort, control []byte) {
 	if len(raw) < 8 {
@@ -131,6 +141,10 @@ func (h *Hub) Apply(snapshot model.Snapshot) error {
 		}
 	}
 	h.mu.Lock()
+	if h.closed {
+		h.mu.Unlock()
+		return net.ErrClosed
+	}
 	old := h.networks
 	h.mu.Unlock()
 	for _, cfg := range snapshot.Networks {
@@ -193,6 +207,10 @@ func (h *Hub) Apply(snapshot model.Snapshot) error {
 		clear(secret)
 		for _, p := range peers {
 			key := hex.EncodeToString(p.PublicKey)
+			if _, duplicate := n.byKey[key]; duplicate {
+				cleanup()
+				return fmt.Errorf("duplicate WireGuard public key in network %s", cfg.ID)
+			}
 			n.peers[p.Node.ID] = p
 			n.byKey[key] = p
 			fmt.Fprintf(&config, "public_key=%s\nallowed_ip=%s/%d\n", key, p.Node.Address, p.Node.Address.BitLen())
@@ -208,6 +226,11 @@ func (h *Hub) Apply(snapshot model.Snapshot) error {
 		next[cfg.ID] = n
 	}
 	h.mu.Lock()
+	if h.closed {
+		h.mu.Unlock()
+		cleanup()
+		return net.ErrClosed
+	}
 	h.networks = next
 	if len(next) == 0 {
 		h.active.Store(nil)
@@ -255,6 +278,7 @@ func (h *Hub) SendFrame(networkID, peer model.ID, frame []byte) (bool, error) {
 }
 func (h *Hub) Close() {
 	h.mu.Lock()
+	h.closed = true
 	old := h.networks
 	h.networks = map[model.ID]*network{}
 	h.active.Store(nil)
@@ -277,6 +301,12 @@ func (h *Hub) Report() []model.LinkStatus {
 		if err != nil {
 			continue
 		}
+		h.mu.Lock()
+		current := !h.closed && h.networks[n.id] == n
+		h.mu.Unlock()
+		if !current {
+			continue
+		}
 		stats := map[string]map[string]string{}
 		var fields map[string]string
 		for _, line := range strings.Split(data, "\n") {
@@ -291,6 +321,7 @@ func (h *Hub) Report() []model.LinkStatus {
 				fields[k] = v
 			}
 		}
+		now := time.Now()
 		for key, p := range n.byKey {
 			f := stats[key]
 			seconds, _ := strconv.ParseInt(f["last_handshake_time_sec"], 10, 64)
@@ -299,14 +330,18 @@ func (h *Hub) Report() []model.LinkStatus {
 			if seconds > 0 {
 				handshake = time.Unix(seconds, nanos)
 			}
-			healthy := !handshake.IsZero() && time.Since(handshake) < 3*time.Minute
+			healthy := !handshake.IsZero() && now.Sub(handshake) < 3*time.Minute
 			rx, _ := strconv.ParseUint(f["rx_bytes"], 10, 64)
 			tx, _ := strconv.ParseUint(f["tx_bytes"], 10, 64)
-			request, rtt, measured, valid := n.probes.sample(p.Node.ID, healthy, time.Now())
+			request, rtt, measured, valid := n.probes.sample(p.Node.ID, healthy, now)
 			if request != nil {
 				if err := n.tun.send(request); err != nil {
-					n.probes.failed(p.Node.ID)
-					rtt, valid, measured = 0, false, time.Time{}
+					if errors.Is(err, errQueueFull) {
+						n.probes.deferProbe(p.Node.ID, now)
+					} else {
+						n.probes.failed(p.Node.ID)
+						rtt, valid, measured = 0, false, time.Time{}
+					}
 				}
 			}
 			out = append(out, model.LinkStatus{RTTMillis: rtt, RTTValid: valid, RTTMeasuredAt: measured, NetworkID: n.id, EdgeID: p.Edge.ID, LinkID: "wg:" + string(n.id) + ":" + string(p.Node.ID), CandidateID: "wireguard", Transport: model.WireGuard, WireGuardPublicKey: n.publicKey, LastHandshake: handshake, Remote: f["endpoint"], Healthy: healthy, Active: healthy, RXBytes: rx, TXBytes: tx})

@@ -15,6 +15,9 @@ type listenerSet struct {
 	done      chan struct{}
 	once      sync.Once
 	wg        sync.WaitGroup
+	mu        sync.Mutex
+	closed    bool
+	err       error
 }
 
 func mergeListeners(listeners []net.Listener) net.Listener {
@@ -47,7 +50,7 @@ func mergeListeners(listeners []net.Listener) net.Listener {
 					default:
 						slog.Error("TCP listener stopped accepting", "listen", listener.Addr(), "error", err)
 					}
-					s.stop()
+					s.fail(err)
 					return
 				}
 				backoff = 5 * time.Millisecond
@@ -64,19 +67,35 @@ func mergeListeners(listeners []net.Listener) net.Listener {
 }
 
 func (s *listenerSet) Addr() net.Addr { return s.listeners[0].Addr() }
+func (s *listenerSet) acceptErr() error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if !s.closed && s.err != nil {
+		return s.err
+	}
+	return net.ErrClosed
+}
 func (s *listenerSet) Accept() (net.Conn, error) {
 	select {
 	case <-s.done:
-		return nil, net.ErrClosed
+		return nil, s.acceptErr()
 	case conn := <-s.accepted:
 		select {
 		case <-s.done:
 			conn.Close()
-			return nil, net.ErrClosed
+			return nil, s.acceptErr()
 		default:
 			return conn, nil
 		}
 	}
+}
+func (s *listenerSet) fail(err error) {
+	s.mu.Lock()
+	if !s.closed && s.err == nil {
+		s.err = err
+	}
+	s.mu.Unlock()
+	s.stop()
 }
 func (s *listenerSet) stop() {
 	s.once.Do(func() {
@@ -86,4 +105,11 @@ func (s *listenerSet) stop() {
 		}
 	})
 }
-func (s *listenerSet) Close() error { s.stop(); s.wg.Wait(); return nil }
+func (s *listenerSet) Close() error {
+	s.mu.Lock()
+	s.closed = true
+	s.mu.Unlock()
+	s.stop()
+	s.wg.Wait()
+	return nil
+}

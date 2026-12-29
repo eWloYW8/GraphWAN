@@ -198,16 +198,11 @@ func (h *QUICHub) DialAt(ctx context.Context, endpoint model.Endpoint, family in
 	if len(addresses) == 0 {
 		return nil, errors.New("endpoint has no address for permitted family")
 	}
-	release, err := h.reserve()
-	if err != nil {
-		return nil, err
+	select {
+	case <-h.udp.done:
+		return nil, net.ErrClosed
+	default:
 	}
-	retained := false
-	defer func() {
-		if !retained {
-			release()
-		}
-	}()
 	port, _ := strconv.ParseUint(u.Port(), 10, 16)
 	tlsConfig := PeerClientTLS(u.Hostname(), identity, nil)
 	tlsConfig.NextProtos = []string{quicProtocol}
@@ -230,11 +225,7 @@ func (h *QUICHub) DialAt(ctx context.Context, endpoint model.Endpoint, family in
 			conn.CloseWithError(1, "datagram support required")
 			return nil, errors.New("peer did not negotiate QUIC datagrams")
 		}
-		retained = true
-		context.AfterFunc(conn.Context(), release)
-		q := newQUIC(conn)
-		q.releaseAdmission = release
-		return q, nil
+		return newQUIC(conn), nil
 	}
 	return nil, err
 }

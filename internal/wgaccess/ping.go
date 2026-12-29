@@ -81,6 +81,14 @@ func (p *pinger) failed(id model.ID) {
 		peer.valid = false
 	}
 }
+func (p *pinger) deferProbe(id model.ID, now time.Time) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if peer := p.peers[id]; peer != nil {
+		peer.sent = time.Time{}
+		peer.next = now.Add(probeTimeout)
+	}
+}
 
 // consume only intercepts our randomized probe tag. User ICMP continues through
 // the normal forwarding path. WireGuard already authenticated the source /32

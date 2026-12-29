@@ -122,12 +122,25 @@ func TestListenerSetStopsOnFatalError(t *testing.T) {
 	merged := mergeListeners([]net.Listener{l1, l2})
 	defer merged.Close()
 
-	l1.results <- stubAcceptResult{err: errors.New("fatal listener error")}
+	fatalErr := errors.New("fatal listener error")
+	l1.results <- stubAcceptResult{err: fatalErr}
 
-	if _, err := merged.Accept(); !errors.Is(err, net.ErrClosed) {
-		t.Fatalf("expected net.ErrClosed after fatal error, got %v", err)
+	if _, err := merged.Accept(); !errors.Is(err, fatalErr) {
+		t.Fatalf("expected %v after fatal error, got %v", fatalErr, err)
 	}
 	if !l1.closed.Load() || !l2.closed.Load() {
 		t.Fatal("expected both listeners to close on fatal error")
+	}
+}
+
+func TestListenerSetExplicitCloseReturnsErrClosed(t *testing.T) {
+	l1 := newStubListener()
+	l2 := newStubListener()
+	merged := mergeListeners([]net.Listener{l1, l2})
+	if err := merged.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := merged.Accept(); !errors.Is(err, net.ErrClosed) {
+		t.Fatalf("expected net.ErrClosed after explicit Close, got %v", err)
 	}
 }

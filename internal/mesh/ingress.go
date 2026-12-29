@@ -81,13 +81,20 @@ func (m *Mesh) classify(conn net.Conn) {
 		conn.Close()
 		return
 	}
+	releaseIP, ok := m.acquirePendingIPLocked(conn.RemoteAddr())
+	if !ok {
+		<-m.sniffSlots
+		m.mu.Unlock()
+		conn.Close()
+		return
+	}
 	m.pending[conn] = true
 	m.wg.Add(1)
 	m.mu.Unlock()
 	go func() {
 		defer m.wg.Done()
 		defer func() { m.mu.Lock(); delete(m.pending, conn); m.mu.Unlock() }()
-		release := sync.OnceFunc(func() { <-m.sniffSlots })
+		release := sync.OnceFunc(func() { <-m.sniffSlots; releaseIP() })
 		transferred := false
 		defer func() {
 			if !transferred {
@@ -129,7 +136,7 @@ func (m *Mesh) classify(conn net.Conn) {
 			}
 			transferred = true
 			release()
-			m.accept(transport.NewStream(current), model.TCP)
+			m.accept(transport.NewStream(current), model.TCP, false)
 		case 22: // TLS handshake record; ALPN distinguishes HTTP/2 from HTTP/1.1.
 			secured := tls.Server(current, m.tls)
 			if err := secured.HandshakeContext(ctx); err != nil {
@@ -161,7 +168,7 @@ func (m *Mesh) classify(conn net.Conn) {
 			case <-m.webListener.done:
 			}
 		case 'P': // HTTP/2 prior knowledge from an explicit TLS-terminating proxy.
-			if !stop() {
+			if !m.hasManualEndpoint(model.GRPC) || !stop() {
 				return
 			}
 			transferred = m.handoffGRPC(ctx, current)
@@ -170,6 +177,22 @@ func (m *Mesh) classify(conn net.Conn) {
 			}
 		}
 	}()
+}
+
+func (m *Mesh) hasManualEndpoint(kind model.Transport) bool {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.closed {
+		return false
+	}
+	for _, g := range m.groups {
+		for _, endpoint := range g.policy.Load().endpoints {
+			if endpoint.Source == model.Manual && endpoint.Transport == kind {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 func (m *Mesh) allowsEndpoint(kind model.Transport, path string) bool {

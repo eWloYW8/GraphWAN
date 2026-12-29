@@ -72,43 +72,84 @@ func (t *TCP) STUNBinding(parent context.Context, server netip.AddrPort) (mapped
 			}
 		}
 	}()
-	if conn == nil {
-		conn, err = DialTCPPort(ctx, t.Addr().(*net.TCPAddr), server)
+	dialFresh := func() (net.Conn, error) {
+		c, dialErr := DialTCPPort(ctx, t.Addr().(*net.TCPAddr), server)
+		if dialErr != nil {
+			return nil, dialErr
+		}
+		t.mu.Lock()
+		select {
+		case <-t.done:
+			t.mu.Unlock()
+			c.Close()
+			return nil, net.ErrClosed
+		default:
+		}
+		if t.bindings[server] != binding {
+			t.mu.Unlock()
+			c.Close()
+			return nil, net.ErrClosed
+		}
+		binding.conn = c
+		t.mu.Unlock()
+		return c, nil
+	}
+	reused := conn != nil
+	if !reused {
+		conn, err = dialFresh()
 		if err != nil {
 			return mapped, err
 		}
-		t.mu.Lock()
-		binding.conn = conn
-		t.mu.Unlock()
 	}
+	mapped, err = exchangeTCPSTUN(ctx, conn, server)
+	if err != nil && reused && ctx.Err() == nil {
+		// Retry once on a fresh TCP connection when the STUN server closed an
+		// idle cached socket between probes.
+		conn.Close()
+		t.mu.Lock()
+		if binding.conn == conn {
+			binding.conn = nil
+		}
+		t.mu.Unlock()
+		conn = nil
+		conn, err = dialFresh()
+		if err != nil {
+			return mapped, err
+		}
+		mapped, err = exchangeTCPSTUN(ctx, conn, server)
+	}
+	return mapped, err
+}
+
+func exchangeTCPSTUN(ctx context.Context, conn net.Conn, server netip.AddrPort) (netip.AddrPort, error) {
 	cleanup, err := deadline(ctx, conn.SetDeadline)
 	if err != nil {
-		return mapped, err
+		return netip.AddrPort{}, err
 	}
 	defer cleanup()
 	request, err := stun.Build(stun.TransactionID, stun.BindingRequest, stun.Fingerprint)
 	if err != nil {
-		return mapped, err
+		return netip.AddrPort{}, err
 	}
 	if err := writeFull(conn, request.Raw); err != nil {
-		return mapped, ctxError(ctx, err)
+		return netip.AddrPort{}, ctxError(ctx, err)
 	}
 	var header [20]byte
 	if _, err := io.ReadFull(conn, header[:]); err != nil {
-		return mapped, ctxError(ctx, err)
+		return netip.AddrPort{}, ctxError(ctx, err)
 	}
 	size := int(binary.BigEndian.Uint16(header[2:4]))
 	if size > 2028 || size%4 != 0 || [12]byte(header[8:20]) != request.TransactionID {
-		return mapped, errors.New("invalid TCP STUN response")
+		return netip.AddrPort{}, errors.New("invalid TCP STUN response")
 	}
 	raw := make([]byte, 20+size)
 	copy(raw, header[:])
 	if _, err := io.ReadFull(conn, raw[20:]); err != nil {
-		return mapped, ctxError(ctx, err)
+		return netip.AddrPort{}, ctxError(ctx, err)
 	}
 	result, valid := parseSTUNResponse(raw, server.Addr().Is4())
 	if !valid {
-		return mapped, errors.New("invalid TCP STUN response")
+		return netip.AddrPort{}, errors.New("invalid TCP STUN response")
 	}
 	return result.address, result.err
 }

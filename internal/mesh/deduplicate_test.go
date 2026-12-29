@@ -33,11 +33,25 @@ func (c *memoryChannel) LocalAddr() net.Addr  { return c.local }
 func (c *memoryChannel) RemoteAddr() net.Addr { return c.remote }
 func (c *memoryChannel) Close() error         { c.cancel(); return nil }
 func (c *memoryChannel) Send(ctx context.Context, raw []byte) error {
-	if raw[0] == 3 {
-		time.Sleep(c.delay)
-	}
 	// Lose the first retirement ACK, after the follower has closed the loser.
 	if raw[0] == 10 && c.dropACK.CompareAndSwap(false, true) {
+		return nil
+	}
+	msg := bytes.Clone(raw)
+	if msg[0] == 3 && c.delay > 0 {
+		go func() {
+			timer := time.NewTimer(c.delay)
+			defer timer.Stop()
+			select {
+			case <-timer.C:
+			case <-c.peer.ctx.Done():
+				return
+			}
+			select {
+			case c.peer.in <- msg:
+			case <-c.peer.ctx.Done():
+			}
+		}()
 		return nil
 	}
 	select {
@@ -45,7 +59,7 @@ func (c *memoryChannel) Send(ctx context.Context, raw []byte) error {
 		return nil // UDP has no remote-close notification.
 	case <-ctx.Done():
 		return ctx.Err()
-	case c.peer.in <- bytes.Clone(raw):
+	case c.peer.in <- msg:
 		return nil
 	}
 }
@@ -193,6 +207,13 @@ func TestDuplicatePathLifecycle(t *testing.T) {
 			if g.links[original[0].id] != nil || g.links[renewed[0].id] == nil || g.suppressed[string(id(102))] != renewed[0].id {
 				t.Fatalf("renewal failed: node=%s old=%v new=%v alias=%s retiring=%v", g.policy.Load().self, g.links[original[0].id] != nil, g.links[renewed[0].id] != nil, g.suppressed[string(id(102))], g.retiring)
 			}
+		}
+		// Follower expires completed retirement records after retirementRetention
+		// even while the winning path stays alive across renewals.
+		time.Sleep(retirementRetention + time.Second)
+		groups[1].deduplicate()
+		if len(groups[1].retiring) != 0 {
+			t.Fatalf("follower leaked retiring records: %v", groups[1].retiring)
 		}
 		// A failed keeper releases aliases, permitting both dialing directions again.
 		for _, g := range groups {

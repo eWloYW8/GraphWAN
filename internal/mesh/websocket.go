@@ -50,5 +50,5 @@ func (m *Mesh) acceptWebSocket(w http.ResponseWriter, r *http.Request) {
 	}
 	// WSS may terminate at a reverse proxy. The outer hop is not trusted as an
 	// Agent identity; the inner Noise handshake still verifies graph membership.
-	m.accept(transport.NewWebSocket(conn, local, remote, path), kind)
+	m.accept(transport.NewWebSocket(conn, local, remote, path), kind, false)
 }
