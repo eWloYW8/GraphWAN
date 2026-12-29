@@ -78,7 +78,11 @@ export function aggregate(
   const samples = views.filter((v) => v.rx !== undefined && v.tx !== undefined)
   const speed =
     live && samples.length ? samples.reduce((sum, v) => sum + v.rx! + v.tx!, 0) : undefined
-  const maximum = live && rtts.length ? Math.max(...rtts) : undefined
+  let maximum: number | undefined
+  if (live && rtts.length) {
+    maximum = rtts[0]
+    for (let i = 1; i < rtts.length; i++) if (rtts[i] > maximum) maximum = rtts[i]
+  }
   const state = !live
     ? 'Unknown'
     : edges.every((e) => !e.enabled)

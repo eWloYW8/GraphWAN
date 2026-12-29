@@ -1,4 +1,4 @@
-import { individualConnection } from './groups'
+import { effectiveEdges, individualConnection } from './groups'
 import { useCallback, useEffect, useRef, useState } from 'react'
 import {
   Network as NetworkIcon,
@@ -140,9 +140,11 @@ export default function App() {
     )
   }, [])
   const clearSession = useCallback(() => {
+    forgetWireGuardKeys()
     setCSRF(null)
     setState(undefined)
     setDraft(undefined)
+    setSelection(null)
     setStatuses([])
     previous.current = []
     setRates({})
@@ -225,6 +227,7 @@ export default function App() {
     return () => window.removeEventListener('beforeunload', warn)
   }, [dirty])
   const navigate = (next: string, id = '') => {
+    if (busy) return
     if (dirty && !confirm('Discard your unsaved topology changes?')) return
     setDraft(undefined)
     setSelection(null)
@@ -234,6 +237,7 @@ export default function App() {
     setNotice('')
   }
   const beginNetwork = () => {
+    if (busy) return
     if (dirty && !confirm('Discard your unsaved topology changes?')) return
     setDraft(undefined)
     setModal('network')
@@ -252,21 +256,17 @@ export default function App() {
     method: string,
     body?: unknown,
     revision = state?.revision,
-    base?: Network,
+    unchanged?: (latest: State) => boolean,
   ) => {
     setBusy(true)
     setError('')
     setNotice('')
     try {
-      const next = base
+      const next = unchanged
         ? await saveConfiguration(
             path,
             { method, body, csrf: csrf!, revision: revision! },
-            (latest) =>
-              equal(
-                latest.networks.find((n) => n.id === base.id),
-                base,
-              ),
+            unchanged,
             loadState,
           )
         : await request<State>(path, { method, body, csrf: csrf!, revision })
@@ -322,14 +322,16 @@ export default function App() {
       <button
         className="icon"
         aria-label="Sign out"
+        disabled={busy}
         onClick={async () => {
           if (dirty && !confirm('Discard unsaved changes and sign out?')) return
           try {
             await request('/logout', { method: 'POST', csrf })
+          } catch {
+            /* Clear local credentials even if the server session already expired. */
+          } finally {
             forgetWireGuardKeys()
             clearSession()
-          } catch (e) {
-            setError(errorText(e))
           }
         }}
       >
@@ -466,15 +468,22 @@ export default function App() {
                 <div className="segmented" role="group" aria-label="Topology mode">
                   <button
                     className={!draft ? 'active' : ''}
+                    disabled={busy}
                     onClick={() => {
-                      if (!dirty || confirm('Discard your unsaved topology changes?'))
+                      if (!dirty || confirm('Discard your unsaved topology changes?')) {
                         setDraft(undefined)
+                        setSelection(null)
+                      }
                     }}
                   >
                     <Eye size={15} />
                     Observe
                   </button>
-                  <button className={draft ? 'active' : ''} onClick={() => !draft && edit()}>
+                  <button
+                    className={draft ? 'active' : ''}
+                    disabled={busy}
+                    onClick={() => !draft && edit()}
+                  >
                     <Pencil size={15} />
                     Edit
                   </button>
@@ -498,12 +507,17 @@ export default function App() {
                         disabled={!dirty || busy || conflict}
                         onClick={async () => {
                           try {
+                            const base = draft.base
                             await mutate(
                               `/networks/${network.id}`,
                               'PUT',
                               draft.network,
                               draft.revision,
-                              draft.base,
+                              (latest) =>
+                                equal(
+                                  latest.networks.find((n) => n.id === base.id),
+                                  base,
+                                ),
                             )
                             setDraft(undefined)
                             setNotice(
@@ -520,14 +534,30 @@ export default function App() {
                     </>
                   ) : (
                     <button
+                      disabled={busy}
                       onClick={() => {
                         if (
                           confirm(
                             `Delete network ${network.name}, including all its nodes and edges?`,
                           )
                         )
-                          void mutate(`/networks/${network.id}`, 'DELETE')
-                            .then(() => navigate('networks'))
+                          void mutate(
+                            `/networks/${network.id}`,
+                            'DELETE',
+                            undefined,
+                            state.revision,
+                            (latest) =>
+                              equal(
+                                latest.networks.find((n) => n.id === network.id),
+                                network,
+                              ),
+                          )
+                            .then(() => {
+                              setDraft(undefined)
+                              setSelection(null)
+                              setView('networks')
+                              setNetworkID('')
+                            })
                             .catch(() => {})
                       }}
                       className="icon danger"
@@ -597,7 +627,7 @@ export default function App() {
                       <p className="mono">{n.cidr}</p>
                       <footer>
                         <span>{n.nodes.length} nodes</span>
-                        <span>{n.edges.length} edges</span>
+                        <span>{effectiveEdges(n).length} edges</span>
                         <span>MTU {n.mtu}</span>
                       </footer>
                     </button>
@@ -633,10 +663,21 @@ export default function App() {
         <CreateNetwork
           close={() => setModal(null)}
           save={async (n) => {
-            const next = await mutate('/networks', 'POST', n)
+            const next = await mutate(
+              '/networks',
+              'POST',
+              n,
+              state.revision,
+              (latest) => !latest.networks.some((item) => item.id === n.id),
+            )
             if (next) {
               setModal(null)
-              navigate('networks', n.id)
+              setDraft(undefined)
+              setSelection(null)
+              setView('networks')
+              setNetworkID(n.id)
+              setError('')
+              setNotice('')
             }
           }}
         />

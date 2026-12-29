@@ -1,4 +1,28 @@
+import ipaddr from 'ipaddr.js'
 import type { Network, Node } from './model'
+
+type ParsedCIDR = { kind: 'ipv4' | 'ipv6'; bits: number; value: bigint; mask: bigint }
+
+function parseCIDR(raw: string): ParsedCIDR | undefined {
+  try {
+    const [addr, bits] = ipaddr.parseCIDR(raw)
+    const bytes = addr.toByteArray()
+    const width = bytes.length * 8
+    const value = bytes.reduce((n, b) => (n << 8n) | BigInt(b), 0n)
+    const shift = BigInt(width - bits)
+    const mask = bits === 0 ? 0n : ((1n << BigInt(bits)) - 1n) << shift
+    if ((value & mask) !== value) return undefined
+    return { kind: addr.kind(), bits, value, mask }
+  } catch {
+    return undefined
+  }
+}
+
+function overlaps(a: ParsedCIDR, b: ParsedCIDR) {
+  if (a.kind !== b.kind) return false
+  const shared = a.bits <= b.bits ? a.mask : b.mask
+  return (a.value & shared) === (b.value & shared)
+}
 
 export function AutoRoutes({
   network,
@@ -9,10 +33,26 @@ export function AutoRoutes({
   node: Node
   change: (network: Network) => void
 }) {
+  const overlay = parseCIDR(network.cidr)
+  const own = (node.advertised_subnets ?? [])
+    .map((s) => parseCIDR(s.prefix))
+    .filter((p): p is ParsedCIDR => !!p)
   const advertised = new Map(
     network.nodes
       .filter((n) => n.id !== node.id)
-      .flatMap((n) => (n.advertised_subnets ?? []).map((s) => [s.prefix, n.name] as const)),
+      .flatMap((n) =>
+        (n.advertised_subnets ?? []).flatMap((s) => {
+          const parsed = parseCIDR(s.prefix)
+          if (
+            !parsed ||
+            parsed.bits === 0 ||
+            (overlay && (parsed.kind !== overlay.kind || overlaps(parsed, overlay))) ||
+            own.some((o) => overlaps(parsed, o))
+          )
+            return []
+          return [[s.prefix, n.name] as const]
+        }),
+      ),
   )
   const selected = node.auto_routes ?? []
   const prefixes = [...new Set([...advertised.keys(), ...selected])]

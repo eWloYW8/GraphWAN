@@ -33,16 +33,25 @@ export default function Servers({
   const [restarting, setRestarting] = useState(false)
   useEffect(() => {
     const controller = new AbortController()
-    const poll = () => {
-      void request<ServerSoftware[]>('/servers/software', { signal: controller.signal })
-        .then(setSoftware)
-        .catch(() => setSoftware([]))
-      void request<Status>('/servers/status', { signal: controller.signal })
-        .then(setStatus)
-        .catch(() => {})
+    let inFlight = false
+    const poll = async () => {
+      if (inFlight || controller.signal.aborted) return
+      inFlight = true
+      try {
+        await Promise.all([
+          request<ServerSoftware[]>('/servers/software', { signal: controller.signal })
+            .then(setSoftware)
+            .catch(() => {}),
+          request<Status>('/servers/status', { signal: controller.signal })
+            .then(setStatus)
+            .catch(() => {}),
+        ])
+      } finally {
+        inFlight = false
+      }
     }
-    poll()
-    const timer = setInterval(poll, 3000)
+    void poll()
+    const timer = setInterval(() => void poll(), 3000)
     return () => {
       controller.abort()
       clearInterval(timer)
@@ -147,6 +156,7 @@ export default function Servers({
       )}
       {editing && (
         <EditServer
+          key={editing.id}
           server={editing}
           state={state}
           csrf={csrf}
@@ -181,7 +191,7 @@ export default function Servers({
                     method: 'POST',
                     csrf,
                     body: { invitation },
-                    signal: AbortSignal.timeout(60000),
+                    timeout: 60000,
                   })
                   setRestarting(true)
                 } catch (e) {
@@ -246,6 +256,7 @@ function EditServer({
   updated: (state: State) => void
   close: () => void
 }) {
+  const [baseRevision] = useState(state.revision)
   const [name, setName] = useState(server.name)
   const [stun, setSTUN] = useState((server.stun_servers ?? []).join('\n'))
   const [endpoints, setEndpoints] = useState<ServerEndpoint[]>(
@@ -266,7 +277,7 @@ function EditServer({
               {
                 method: 'PATCH',
                 csrf,
-                revision: state.revision,
+                revision: baseRevision,
                 body: {
                   name,
                   stun_servers: stun

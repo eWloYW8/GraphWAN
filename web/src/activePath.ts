@@ -38,10 +38,7 @@ export function activePath(
     const endpoint = (id: string) =>
       statuses.find((s) => s.agent_id === network.nodes.find((n) => n.id === id)?.agent_id)
     const healthy = (s: AgentStatus | undefined) =>
-      !!s?.connected &&
-      Date.now() - Date.parse(s.last_seen) <= 45000 &&
-      !s.config_error &&
-      !s.runtime_error
+      !!s?.connected && !s.config_error && !s.runtime_error
     const left = endpoint(a),
       right = endpoint(b)
     if (

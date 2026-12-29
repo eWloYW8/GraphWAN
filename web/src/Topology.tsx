@@ -225,6 +225,7 @@ export default function Topology({
   )
 
   const enter = (kind: 'group' | 'link', id: string) => {
+    if (viewStyle === 'globe') setViewStyle('line')
     setScope({ kind, id })
     select(null)
   }
@@ -235,6 +236,17 @@ export default function Topology({
   useEffect(() => {
     if (scope && !scopeGroup && !scopeLink) setScope(null)
   }, [scope, scopeGroup, scopeLink])
+  useEffect(() => {
+    if (!selection) return
+    const valid =
+      selection.type === 'path'
+        ? network.nodes.some((n) => n.id === selection.id) &&
+          network.nodes.some((n) => n.id === selection.target)
+        : selection.type === 'node'
+          ? network.nodes.some((n) => n.id === selection.id)
+          : allEdges.some((e) => e.id === selection.id)
+    if (!valid) select(null)
+  }, [selection, network.nodes, allEdges, select])
   const [viewStyle, setViewStyle] = useState<LineStyle | 'globe'>(() => {
     try {
       const saved = localStorage.getItem('graphwan:line-style')
@@ -499,7 +511,11 @@ export default function Topology({
       labelBgStyle: { fill: '#fff' },
       labelBgPadding: [8, 5] as [number, number],
       labelBgBorderRadius: 5,
-      ariaLabel: `Edge ${network.nodes.find((n) => n.id === e.a)?.name} to ${network.nodes.find((n) => n.id === e.b)?.name}`,
+      ariaLabel: `Edge ${network.nodes.find((n) => n.id === e.a)?.name} to ${
+        link
+          ? network.groups?.find((g) => g.id === e.b)?.name
+          : network.nodes.find((n) => n.id === e.b)?.name
+      }`,
     }
   })
   const node =
@@ -1462,16 +1478,19 @@ export default function Topology({
                   key={n.id}
                   onClick={(event) => selectNode(n.id, event.ctrlKey || event.metaKey)}
                 >
-                  <Server size={15} />
+                  {n.wireguard ? <Cable size={15} /> : <Server size={15} />}
                   <span>
                     {n.name}
                     <small>{n.address}</small>
                   </span>
                   <i
-                    className={`dot ${nodeState(
-                      state.agents.find((a) => a.id === n.agent_id),
-                      status.get(n.agent_id),
-                      live,
+                    className={`dot ${(n.wireguard
+                      ? wireGuardNodeState(network, n, state, statuses, live)
+                      : nodeState(
+                          state.agents.find((a) => a.id === n.agent_id),
+                          status.get(n.agent_id),
+                          live,
+                        )
                     ).toLowerCase()}`}
                   />
                 </button>

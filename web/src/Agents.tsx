@@ -108,6 +108,13 @@ function AgentEditor({
   close: () => void
   updated: (s: State) => void
 }) {
+  const memberships = (s: State) =>
+    s.networks
+      .filter((n) => n.nodes.some((node) => node.agent_id === agent.id))
+      .map((n) => n.id)
+      .sort()
+  const [baseRevision] = useState(state.revision)
+  const [baseMemberships] = useState(() => memberships(state))
   const [name, setName] = useState(agent.name)
   const [port, setPort] = useState(agent.listen_port)
   const [stunServers, setSTUNServers] = useState((agent.stun_servers ?? []).join('\n'))
@@ -140,19 +147,22 @@ function AgentEditor({
         method,
         body,
         csrf,
-        revision: state.revision,
+        revision: baseRevision,
       }
       updated(
-        method === 'PATCH'
-          ? await saveConfiguration(
-              `/agents/${agent.id}`,
-              options,
-              (latest) =>
+        await saveConfiguration(
+          `/agents/${agent.id}`,
+          options,
+          method === 'PATCH'
+            ? (latest) =>
                 JSON.stringify(editable(latest.agents.find((a) => a.id === agent.id))) ===
-                JSON.stringify(editable(agent)),
-              updated,
-            )
-          : await request<State>(`/agents/${agent.id}`, options),
+                JSON.stringify(editable(agent))
+            : (latest) =>
+                JSON.stringify(editable(latest.agents.find((a) => a.id === agent.id))) ===
+                  JSON.stringify(editable(agent)) &&
+                JSON.stringify(memberships(latest)) === JSON.stringify(baseMemberships),
+          updated,
+        ),
       )
       close()
     } catch (e) {
@@ -237,12 +247,15 @@ function AgentEditor({
               <Field label={`Endpoint ${i + 1} transport`}>
                 <select
                   value={ep.transport}
-                  onChange={(e) =>
+                  onChange={(e) => {
+                    const u = ep.url.trim()
                     change(ep.id, {
                       transport: e.target.value as Transport,
-                      url: ep.url.replace(/^[a-z]+:/, `${e.target.value}:`),
+                      url: /^[a-z][a-z0-9+.-]*:\/\//i.test(u)
+                        ? u.replace(/^[a-z][a-z0-9+.-]*:\/\//i, `${e.target.value}://`)
+                        : `${e.target.value}://${u}`,
                     })
-                  }
+                  }}
                 >
                   {transports.map((t) => (
                     <option key={t} value={t}>
@@ -295,6 +308,7 @@ function AgentEditor({
             <button
               type="button"
               className="danger"
+              disabled={originalChanged}
               onClick={() => {
                 if (
                   confirm(

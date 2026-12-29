@@ -42,7 +42,7 @@ export function useAgentLocations(agents: Agent[], active: boolean) {
       let delay = 60_000
       try {
         const incoming = await request<Locations>('/agents/locations', {
-          signal: AbortSignal.any([controller.signal, AbortSignal.timeout(15_000)]),
+          signal: controller.signal,
         })
         if (controller.signal.aborted) return
         setData((old) => (JSON.stringify(old) === JSON.stringify(incoming) ? old : incoming))
@@ -51,7 +51,6 @@ export function useAgentLocations(agents: Agent[], active: boolean) {
       } catch (e) {
         if (!controller.signal.aborted) {
           setError(errorText(e))
-          setData(undefined)
         }
       } finally {
         running = false

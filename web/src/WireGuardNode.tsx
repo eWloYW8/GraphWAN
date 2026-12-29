@@ -218,9 +218,12 @@ export default function WireGuardNode({
           min={0}
           max={65535}
           value={keepalive}
-          onChange={(e) =>
-            setKeepalive(Math.max(0, Math.min(65535, Math.floor(Number(e.target.value)))))
-          }
+          onChange={(e) => {
+            const value = Number(e.target.value)
+            setKeepalive(
+              Number.isFinite(value) ? Math.max(0, Math.min(65535, Math.floor(value))) : 0,
+            )
+          }}
         />
       </Field>
       {error && (

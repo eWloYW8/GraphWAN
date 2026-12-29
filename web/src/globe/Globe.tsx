@@ -18,7 +18,10 @@ function position(latitude: number, longitude: number) {
   )
 }
 
-function earthTexture() {
+let cachedEarthCanvas: HTMLCanvasElement | null = null
+
+function earthCanvas() {
+  if (cachedEarthCanvas) return cachedEarthCanvas
   const canvas = document.createElement('canvas')
   canvas.width = 4096
   canvas.height = 2048
@@ -58,7 +61,12 @@ function earthTexture() {
     ctx.fill('evenodd')
     ctx.stroke()
   }
-  const texture = new THREE.CanvasTexture(canvas)
+  cachedEarthCanvas = canvas
+  return canvas
+}
+
+function earthTexture() {
+  const texture = new THREE.CanvasTexture(earthCanvas())
   texture.colorSpace = THREE.SRGBColorSpace
   return texture
 }

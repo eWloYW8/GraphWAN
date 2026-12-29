@@ -124,6 +124,10 @@ export function planRoutes(
     }
     const a = { x: pair.source.x, y: pair.source.y },
       b = { x: pair.target.x, y: pair.target.y }
+    if (fast || edges.length > 80) {
+      routes.set(edge.id, makeRoute([a, b]))
+      continue
+    }
     const obstacles = [...rectangles].map(([id, r]) => {
       const padding = id === edge.a || id === edge.b ? 0 : 12
       return {
@@ -134,7 +138,7 @@ export function planRoutes(
       }
     })
     const clear = (p: Point, q: Point) => !obstacles.some((r) => blocked(p, q, r))
-    if (fast || clear(a, b)) {
+    if (clear(a, b)) {
       routes.set(edge.id, makeRoute([a, b]))
       continue
     }
@@ -188,6 +192,9 @@ export function planLabels(
   priority: Set<string>,
   labelScale = 1,
 ) {
+  if (routes.size > 80) {
+    return new Map([...routes].map(([id, route]) => [id, { x: route.labelX, y: route.labelY }]))
+  }
   const width = 188 * labelScale
   const height = 28 * labelScale
   const labels: Rect[] = []

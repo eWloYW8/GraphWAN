@@ -5,7 +5,7 @@ import type { State } from './model'
 // Retry only after confirming that everything this edit replaces is unchanged.
 export async function saveConfiguration(
   path: string,
-  options: { method: string; body: unknown; csrf: string; revision: number },
+  options: { method: string; body?: unknown; csrf: string; revision: number },
   unchanged: (state: State) => boolean,
   updated: (state: State) => void,
 ): Promise<State> {

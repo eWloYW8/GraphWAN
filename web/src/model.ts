@@ -103,15 +103,7 @@ export type Link = {
 // WireGuard uses optional ICMP samples; missing replies never imply zero RTT.
 export function linkRTT(link: Link | undefined): number | undefined {
   if (!link || !Number.isFinite(link.rtt_ms) || link.rtt_ms < 0) return undefined
-  if (
-    link.transport === 'wireguard' &&
-    (!link.rtt_valid ||
-      !link.healthy ||
-      !link.rtt_measured_at ||
-      !Number.isFinite(Date.parse(link.rtt_measured_at)) ||
-      Date.now() - Date.parse(link.rtt_measured_at) > 40_000)
-  )
-    return undefined
+  if (link.transport === 'wireguard' && (!link.rtt_valid || !link.healthy)) return undefined
   return link.rtt_ms
 }
 export function latencyLabel(link: Link | undefined) {

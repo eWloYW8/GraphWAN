@@ -61,7 +61,9 @@ export function wireGuardAccess(
   )
   const endpoints = (agent?.endpoints ?? [])
     .filter(
-      (e) => e.transport === 'udp' && (!e.expires_at || Date.parse(e.expires_at) > Date.now()),
+      (e) =>
+        e.transport === 'udp' &&
+        (e.source !== 'observed' || !e.expires_at || Date.parse(e.expires_at) > Date.now()),
     )
     .map((e) => {
       try {
