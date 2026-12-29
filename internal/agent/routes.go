@@ -19,11 +19,45 @@ func carryLiveRoutes(snapshot model.Snapshot, previous *model.RouteUpdate) model
 	for _, n := range previous.Networks {
 		old[n.ID] = n.Routes
 	}
+	const maxCost = uint64(model.MaxNodes) * uint64(^uint32(0))
 	for i := range next.Networks {
 		n := &next.Networks[i]
-		n.Routes = append([]model.Route{}, old[n.ID]...)
-		// Topology edits may invalidate a retained route. Withdraw that network
-		// until its new live table arrives instead of falling back to static paths.
+		prior, existed := old[n.ID]
+		if !existed {
+			// Retain compiled static routes for newly added networks until live routes arrive.
+			continue
+		}
+		destinations := make(map[model.ID]bool, len(n.Directory))
+		for _, d := range n.Directory {
+			if d.NodeID != n.Self.ID {
+				destinations[d.NodeID] = true
+			}
+		}
+		peers := make(map[model.ID]model.Peer, len(n.Peers))
+		for _, p := range n.Peers {
+			peers[p.Node.ID] = p
+		}
+		seen := make(map[model.ID]bool, len(prior))
+		retained := make([]model.Route, 0, len(prior))
+		for _, r := range prior {
+			if !destinations[r.Destination] || seen[r.Destination] {
+				continue
+			}
+			peer, ok := peers[r.NextHop]
+			if !ok || r.Cost < uint64(peer.Edge.Weight) || r.Cost > maxCost {
+				continue
+			}
+			if peer.Node.WireGuard != nil && r.Destination != r.NextHop {
+				continue
+			}
+			if r.Destination == r.NextHop && r.Cost != uint64(peer.Edge.Weight) {
+				continue
+			}
+			seen[r.Destination] = true
+			retained = append(retained, r)
+		}
+		n.Routes = retained
+		// Topology edits may invalidate another invariant; fall back to withdrawal.
 		check := next
 		check.Networks = []model.NetworkConfig{*n}
 		if check.Validate(snapshot.AgentID) != nil {
@@ -31,6 +65,27 @@ func carryLiveRoutes(snapshot model.Snapshot, previous *model.RouteUpdate) model
 		}
 	}
 	return next
+}
+
+func routeUpdateFromSnapshot(snapshot model.Snapshot) model.RouteUpdate {
+	owned := model.RouteUpdate{Revision: snapshot.Revision, Networks: make([]model.NetworkRoutes, 0, len(snapshot.Networks))}
+	for _, n := range snapshot.Networks {
+		owned.Networks = append(owned.Networks, model.NetworkRoutes{ID: n.ID, Routes: append([]model.Route{}, n.Routes...)})
+	}
+	return owned
+}
+
+func (r *DataPlane) LiveRoutes() *model.RouteUpdate {
+	r.applyMu.Lock()
+	defer r.applyMu.Unlock()
+	if r.lastRoutes == nil {
+		return nil
+	}
+	owned := model.RouteUpdate{Revision: r.lastRoutes.Revision, Networks: make([]model.NetworkRoutes, 0, len(r.lastRoutes.Networks))}
+	for _, n := range r.lastRoutes.Networks {
+		owned.Networks = append(owned.Networks, model.NetworkRoutes{ID: n.ID, Routes: append([]model.Route{}, n.Routes...)})
+	}
+	return &owned
 }
 
 func (r *DataPlane) ApplyRoutes(update model.RouteUpdate) error {

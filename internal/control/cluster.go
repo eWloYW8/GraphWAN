@@ -41,6 +41,8 @@ func (s *Server) StartCluster(identity cluster.Identity, directory string) (*clu
 		if !decode(w, r, &input) {
 			return
 		}
+		rc := http.NewResponseController(w)
+		_ = rc.SetWriteDeadline(time.Now().Add(60 * time.Second))
 		ctx, cancel := context.WithTimeout(r.Context(), 45*time.Second)
 		defer cancel()
 		if err := runtime.PrepareJoin(ctx, input.Invitation); err != nil {
@@ -48,6 +50,7 @@ func (s *Server) StartCluster(identity cluster.Identity, directory string) (*clu
 			return
 		}
 		respond(w, 202, map[string]bool{"restarting": true})
+		_ = rc.Flush()
 		s.reloadOnce.Do(func() { close(s.reload) })
 	}))
 	s.mux.HandleFunc("PATCH /api/v1/servers/{id}", s.auth.require(s.patchServer))
@@ -65,10 +68,21 @@ func (s *Server) StartCluster(identity cluster.Identity, directory string) (*clu
 }
 func (s *Server) Reload() <-chan struct{} { return s.reload }
 func (s *Server) localTelemetry() []model.AgentStatus {
+	var valid map[model.ID]bool
+	if state, err := s.db.Read(); err == nil {
+		valid = make(map[model.ID]bool, len(state.Agents))
+		for _, a := range state.Agents {
+			valid[a.ID] = true
+		}
+	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	out := make([]model.AgentStatus, 0, len(s.statuses))
-	for _, status := range s.statuses {
+	for id, status := range s.statuses {
+		if valid != nil && !valid[id] {
+			delete(s.statuses, id)
+			continue
+		}
 		status.Resources = status.Resources.Clone()
 		status.Links = append([]model.LinkStatus{}, status.Links...)
 		out = append(out, status)

@@ -49,18 +49,16 @@ func InterfaceEndpoints(identity Identity, addr net.Addr) ([]model.ServerEndpoin
 		if endpoint.Transport != model.TCP {
 			continue
 		}
-		if !bound.IsUnspecified() {
-			parsed, err := url.Parse(endpoint.URL)
-			if err != nil {
-				return nil, err
-			}
-			address, err := netip.ParseAddr(parsed.Hostname())
-			if err != nil {
-				return nil, err
-			}
-			if address != bound.Unmap() {
-				continue
-			}
+		parsed, err := url.Parse(endpoint.URL)
+		if err != nil {
+			continue
+		}
+		address, err := netip.ParseAddr(parsed.Hostname())
+		if err != nil || address.Zone() != "" || address.IsLinkLocalUnicast() {
+			continue
+		}
+		if !bound.IsUnspecified() && address != bound.Unmap() {
+			continue
 		}
 		out = append(out, model.ServerEndpoint{ID: endpoint.ID, URL: endpoint.URL, Transport: "tcp", Source: model.Interface})
 		if len(out) >= model.MaxEndpoints-8 {

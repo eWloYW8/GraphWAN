@@ -3,7 +3,6 @@ package tunnel
 import (
 	"errors"
 	"fmt"
-	"io"
 	"os"
 	"sync"
 	"sync/atomic"
@@ -75,9 +74,9 @@ func (d *ringDevice) Read(raw []byte) (int, error) {
 		if len(packet) == 0 {
 			return 0, fmt.Errorf("%w: empty receive ring packet", ErrUnavailable)
 		}
-		if len(packet) > len(raw) {
+		if len(packet) > len(raw) || (packet[0]>>4 != 4 && packet[0]>>4 != 6) {
 			d.ring.release(packet)
-			return 0, io.ErrShortBuffer
+			continue
 		}
 		n := copy(raw, packet)
 		d.ring.release(packet)

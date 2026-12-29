@@ -199,6 +199,10 @@ func (r *DataPlane) Apply(ctx context.Context, snapshot model.Snapshot) error {
 	if err := next.mesh.Apply(snapshot); err != nil {
 		return err
 	}
+	if r.lastRoutes != nil {
+		carried := routeUpdateFromSnapshot(forwardingSnapshot)
+		r.lastRoutes = &carried
+	}
 	r.state.Store(next)
 	select {
 	case r.discoveryWake <- struct{}{}:
@@ -266,6 +270,9 @@ func (r *DataPlane) readTunnel(network model.ID, device *runtimeTunnel) {
 	buffer := make([]byte, packet.MaxPayload+1)
 	for {
 		n, err := device.Read(buffer)
+		if errors.Is(err, io.ErrShortBuffer) {
+			continue
+		}
 		if err == nil && n == 0 {
 			err = io.ErrNoProgress
 		}
@@ -320,6 +327,19 @@ func (r *DataPlane) readTunnelBatch(network model.ID, device *runtimeTunnel, bat
 	}
 	for {
 		n, err := batch.ReadBatch(buffers, sizes)
+		if isTransientReadError(err) {
+			if n > 0 {
+				state := r.state.Load()
+				if state != nil && state.devices[network] == device {
+					for i := range n {
+						packets[i] = buffers[i][:sizes[i]]
+					}
+					state.router.FromTunnelBatch(r.ctx, network, packets[:n])
+					clear(packets[:n])
+				}
+			}
+			continue
+		}
 		if err == nil && n == 0 {
 			err = io.ErrNoProgress
 		}

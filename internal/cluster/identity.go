@@ -12,6 +12,7 @@ import (
 	"encoding/pem"
 	"errors"
 	"os"
+	"time"
 
 	"github.com/eWloYW8/GraphWAN/internal/model"
 	"github.com/eWloYW8/GraphWAN/internal/pki"
@@ -89,6 +90,12 @@ func (i Identity) TLSCertificate() (tls.Certificate, error) {
 	return tls.Certificate{Certificate: [][]byte{cert.Raw}, PrivateKey: i.Key, Leaf: cert}, nil
 }
 
+const certRenewWindow = 30 * 24 * time.Hour
+
+func needsCertRenewal(cert tls.Certificate, now time.Time) bool {
+	return cert.Leaf == nil || !now.Before(cert.Leaf.NotAfter.Add(-certRenewWindow))
+}
+
 func Initialize(db *store.Store, ca *pki.Authority, identity *Identity, endpoints []model.ServerEndpoint) error {
 	state, err := db.Read()
 	if err != nil {
@@ -121,7 +128,8 @@ func Initialize(db *store.Store, ca *pki.Authority, identity *Identity, endpoint
 	if !found {
 		return errors.New("local server identity absent from cluster")
 	}
-	if len(identity.Certificate) == 0 {
+	cert, certErr := identity.TLSCertificate()
+	if certErr != nil || needsCertRenewal(cert, time.Now()) {
 		csr, err := identity.CSR()
 		if err != nil {
 			return err
@@ -130,7 +138,9 @@ func Initialize(db *store.Store, ca *pki.Authority, identity *Identity, endpoint
 		if err != nil {
 			return err
 		}
-		return identity.Save(db)
+		if err = identity.Save(db); err != nil {
+			return err
+		}
 	}
 	_, err = identity.TLSCertificate()
 	return err

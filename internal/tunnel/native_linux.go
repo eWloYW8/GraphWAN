@@ -129,7 +129,16 @@ func (d *native) Read(raw []byte) (int, error) {
 }
 func (d *native) BatchSize() int { return d.device.BatchSize() }
 func (d *native) ReadBatch(buffers [][]byte, sizes []int) (int, error) {
-	return d.device.Read(buffers, sizes, 0)
+	for {
+		n, err := d.device.Read(buffers, sizes, 0)
+		if errors.Is(err, wgtun.ErrTooManySegments) {
+			if n > 0 {
+				return n, nil
+			}
+			continue
+		}
+		return n, err
+	}
 }
 func (d *native) Write(raw []byte) (int, error) {
 	if err := d.WriteBatch([][]byte{raw}); err != nil {

@@ -92,6 +92,9 @@ func (r *Runtime) StartMembership(local func() []model.AgentStatus) {
 				}
 			}
 			r.layer.channels.prune(allowed)
+			// Capture the commit index before probing so an unreachable peer's
+			// 2s timeout cannot starve healthy Nonvoter promotion under writes.
+			targetCommit := r.Raft.CommitIndex()
 			// Probe in parallel: an unreachable member must not delay healthy peers.
 			var wg sync.WaitGroup
 			for _, p := range state.Servers {
@@ -115,13 +118,47 @@ func (r *Runtime) StartMembership(local func() []model.AgentStatus) {
 			if r.Raft.State() != raft.Leader {
 				continue
 			}
+			// Ensure this leader's FSM has applied all committed state before
+			// reconciling Raft membership so a newly joined member is never evicted.
+			if r.Raft.Barrier(time.Second).Error() != nil {
+				continue
+			}
+			state, err = r.DB.Read()
+			if err != nil {
+				continue
+			}
+			allowed = make(map[model.ID]bool, len(state.Servers))
+			for _, p := range state.Servers {
+				if p.ID != r.Identity.ID && !p.Revoked {
+					allowed[p.ID] = true
+				}
+			}
 			future := r.Raft.GetConfiguration()
 			if future.Error() != nil {
 				continue
 			}
 			members := map[model.ID]raft.Server{}
+			voters := 0
 			for _, p := range future.Configuration().Servers {
 				members[model.ID(p.ID)] = p
+				if p.Suffrage == raft.Voter {
+					voters++
+				}
+			}
+			removed := false
+			for id, member := range members {
+				if id == r.Identity.ID || allowed[id] {
+					continue
+				}
+				if member.Suffrage == raft.Voter && voters <= 1 {
+					continue
+				}
+				r.Raft.RemoveServer(member.ID, 0, time.Second).Error()
+				removed = true
+				break
+			}
+			if removed {
+				continue
 			}
 			for _, p := range state.Servers {
 				if p.Revoked || p.ID == r.Identity.ID {
@@ -138,7 +175,7 @@ func (r *Runtime) StartMembership(local func() []model.AgentStatus) {
 				r.status.mu.Lock()
 				remote := r.status.peers[p.ID]
 				r.status.mu.Unlock()
-				if time.Since(remote.at) < 3*time.Second && remote.status.Applied >= r.Raft.CommitIndex() {
+				if time.Since(remote.at) < 5*time.Second && remote.status.Applied >= targetCommit && targetCommit > 0 {
 					r.Raft.AddVoter(member.ID, member.Address, 0, time.Second).Error()
 					break
 				}

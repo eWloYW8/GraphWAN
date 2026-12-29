@@ -89,7 +89,7 @@ func runAgentUpdate(args []string) error {
 		return errors.New("start the registered service before requesting an update")
 	}
 	j := updater.ReadJournal(absolute)
-	if j.Status.Phase == "downloading" || j.Status.Phase == "installing" {
+	if j.Status.Phase == "downloading" || j.Status.Phase == "installing" && time.Since(j.Status.UpdatedAt) <= 25*time.Minute {
 		return errors.New("update already in progress")
 	}
 	request := model.UpdateRequest{ID: model.NewID(), Source: *source, CreatedAt: time.Now().UTC()}
@@ -153,17 +153,53 @@ func helperConfig(job updateJob) *service.Config {
 	if runtime.GOOS == "windows" {
 		suffix = ".exe"
 	}
-	config := &service.Config{Name: job.Helper, DisplayName: "GraphWAN update", Executable: filepath.Join(job.Directory, "helper"+suffix), Arguments: []string{"_apply-update", filepath.Join(job.Directory, "job.json")}, WorkingDirectory: job.Directory, Option: service.KeyValue{"RunAtLoad": true, "KeepAlive": false, "OnFailure": "noaction", "SystemdScript": updateSystemdUnit}}
+	config := &service.Config{
+		Name:             job.Helper,
+		DisplayName:      "GraphWAN update",
+		Executable:       filepath.Join(job.Directory, "helper"+suffix),
+		Arguments:        []string{"_apply-update", filepath.Join(job.Directory, "job.json")},
+		WorkingDirectory: job.Directory,
+		Option: service.KeyValue{
+			"RunAtLoad":     false,
+			"KeepAlive":     false,
+			"StartType":     "manual",
+			"OnFailure":     "noaction",
+			"SystemdScript": updateSystemdUnit,
+		},
+	}
 	configureLinuxScripts(config, true)
 	return config
 }
-func launchUpdateHelper(r updater.Receipt, stage string, req model.UpdateRequest) error {
-	lock := r.Executable + ".update-lock"
+
+const staleLockTimeout = 25 * time.Minute
+
+func acquireUpdateLock(lock string) error {
 	f, err := os.OpenFile(lock, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0600)
+	if errors.Is(err, os.ErrExist) {
+		// Serialize stale-lock reclamation so two processes sharing a binary
+		// cannot unlink each other's freshly created lock file.
+		reclaim := lock + ".reclaim"
+		if rf, rErr := os.OpenFile(reclaim, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0600); rErr == nil {
+			_ = rf.Close()
+			defer os.Remove(reclaim)
+			if info, statErr := os.Lstat(lock); statErr == nil && info.Mode().IsRegular() && time.Since(info.ModTime()) > staleLockTimeout {
+				if os.Remove(lock) == nil {
+					f, err = os.OpenFile(lock, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0600)
+				}
+			}
+		}
+	}
 	if err != nil {
 		return fmt.Errorf("another update owns %s: %w", lock, err)
 	}
-	f.Close()
+	return f.Close()
+}
+
+func launchUpdateHelper(r updater.Receipt, stage string, req model.UpdateRequest) error {
+	lock := r.Executable + ".update-lock"
+	if err := acquireUpdateLock(lock); err != nil {
+		return err
+	}
 	launched := false
 	defer func() {
 		if !launched {
@@ -186,6 +222,11 @@ func launchUpdateHelper(r updater.Receipt, stage string, req model.UpdateRequest
 	if err != nil {
 		return err
 	}
+	defer func() {
+		if !launched {
+			os.RemoveAll(dir)
+		}
+	}()
 	job := updateJob{Receipt: r, Request: req, Stage: stage, Helper: "graphwan-update-" + string(req.ID), Directory: dir}
 	config := helperConfig(job)
 	if err = copyExecutable(r.Executable, config.Executable); err != nil {
@@ -203,6 +244,8 @@ func launchUpdateHelper(r updater.Receipt, stage string, req model.UpdateRequest
 	}
 	// Update helpers are transient and must never replay a stale job at boot.
 	switch service.Platform() {
+	case "linux-systemd":
+		err = exec.Command("systemctl", "disable", job.Helper+".service").Run()
 	case "linux-openrc":
 		err = exec.Command("rc-update", "delete", job.Helper).Run()
 	case "linux-procd":
@@ -215,6 +258,14 @@ func launchUpdateHelper(r updater.Receipt, stage string, req model.UpdateRequest
 	if err = helper.Start(); err != nil {
 		_ = helper.Uninstall()
 		return err
+	}
+	// On macOS, RunAtLoad is false so boot never replays a stale job; start the
+	// loaded launchd job explicitly once.
+	if runtime.GOOS == "darwin" {
+		if err = exec.Command("launchctl", "start", job.Helper).Run(); err != nil {
+			_ = helper.Uninstall()
+			return err
+		}
 	}
 	launched = true
 	return nil
@@ -303,6 +354,54 @@ func binaryVersion(path string, want string) error {
 	}
 	return nil
 }
+func parseSystemdHealth(output, expectedPID string) (pid string, restarted bool, err error) {
+	props := map[string]string{}
+	for _, line := range strings.Split(output, "\n") {
+		if k, v, ok := strings.Cut(strings.TrimSpace(line), "="); ok {
+			props[k] = v
+		}
+	}
+	if n := props["NRestarts"]; n != "" && n != "0" {
+		return "", true, errors.New("updated service restarted during startup")
+	}
+	if props["ActiveState"] != "active" || props["SubState"] != "running" {
+		return "", false, errors.New("updated service is not active/running")
+	}
+	pid = props["MainPID"]
+	if pid == "" || pid == "0" {
+		return "", false, errors.New("updated service has no running worker PID")
+	}
+	if expectedPID != "" && pid != expectedPID {
+		return "", true, errors.New("updated service PID changed during startup")
+	}
+	return pid, false, nil
+}
+
+func querySystemdHealth(name, expectedPID string) (string, bool, error) {
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	out, err := exec.CommandContext(ctx, "systemctl", "show", "-p", "ActiveState", "-p", "SubState", "-p", "NRestarts", "-p", "MainPID", name+".service").Output()
+	if err != nil {
+		return "", false, err
+	}
+	return parseSystemdHealth(string(out), expectedPID)
+}
+
+func waitSystemdHealthy(name string, timeout time.Duration) (string, error) {
+	deadline := time.Now().Add(timeout)
+	for time.Now().Before(deadline) {
+		pid, restarted, err := querySystemdHealth(name, "")
+		if err == nil {
+			return pid, nil
+		}
+		if restarted {
+			return "", err
+		}
+		time.Sleep(250 * time.Millisecond)
+	}
+	return "", errors.New("service did not reach active/running state")
+}
+
 func waitService(s service.Service, want service.Status, timeout time.Duration) error {
 	deadline := time.Now().Add(timeout)
 	for time.Now().Before(deadline) {
@@ -370,9 +469,25 @@ func applyUpdate(job updateJob) error {
 	restore := func(cause error) error {
 		_ = s.Stop()
 		_ = waitService(s, service.StatusStopped, 30*time.Second)
-		_ = os.Remove(r.Executable)
-		if err := os.Rename(backup, r.Executable); err != nil {
-			return fmt.Errorf("%v; rollback failed: %w", cause, err)
+		// A stopped Windows service may retain its failed image handle briefly.
+		deadline := time.Now().Add(15 * time.Second)
+		var rollbackErr error
+		for {
+			if removeErr := os.Remove(r.Executable); removeErr == nil || os.IsNotExist(removeErr) {
+				rollbackErr = os.Rename(backup, r.Executable)
+				if rollbackErr == nil {
+					break
+				}
+			} else {
+				rollbackErr = removeErr
+			}
+			if time.Now().After(deadline) {
+				break
+			}
+			time.Sleep(250 * time.Millisecond)
+		}
+		if rollbackErr != nil {
+			return fmt.Errorf("%v; rollback failed: %w", cause, rollbackErr)
 		}
 		if err := s.Start(); err != nil {
 			return fmt.Errorf("%v; old binary restored but restart failed: %w", cause, err)
@@ -384,6 +499,21 @@ func applyUpdate(job updateJob) error {
 	}
 	if err = s.Start(); err != nil {
 		return restore(err)
+	}
+	if service.Platform() == "linux-systemd" {
+		// kardianos/service treats systemd's activating (auto-restart) state as
+		// running. Inspect systemd properties directly so crash loops roll back.
+		initialPID, err := waitSystemdHealthy(r.Name, 30*time.Second)
+		if err != nil {
+			return restore(err)
+		}
+		for i := 0; i < 10; i++ {
+			time.Sleep(time.Second)
+			if _, _, err := querySystemdHealth(r.Name, initialPID); err != nil {
+				return restore(err)
+			}
+		}
+		return nil
 	}
 	if err = waitService(s, service.StatusRunning, 30*time.Second); err != nil {
 		return restore(err)

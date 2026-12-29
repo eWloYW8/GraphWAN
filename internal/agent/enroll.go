@@ -27,8 +27,12 @@ func Enroll(ctx context.Context, cache *Cache, invite model.AgentInvitation, nam
 		if existing.Directory == nil || existing.Directory.ClusterID != invite.Directory.ClusterID || !bytes.Equal(existing.CA, invite.Directory.CA) {
 			return nil, errors.New("agent is already registered with a different cluster; identity was not changed")
 		}
-		if _, err := cache.TLSCertificate(*existing); err != nil {
+		cert, err := cache.TLSCertificate(*existing)
+		if err != nil {
 			return nil, err
+		}
+		if !time.Now().Before(cert.Leaf.NotAfter) {
+			return nil, errors.New("existing agent certificate has expired; remove agent.db to re-enroll")
 		}
 		return existing, nil
 	}

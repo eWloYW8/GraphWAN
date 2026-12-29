@@ -45,6 +45,11 @@ type Options struct {
 	Logger  *slog.Logger
 }
 
+const (
+	certRenewWindow = 30 * 24 * time.Hour
+	certRenewRetry  = time.Hour
+)
+
 type Client struct {
 	enrollmentDirectory *model.ServerDirectory
 	cache               *Cache
@@ -55,6 +60,9 @@ type Client struct {
 	failedTargets       map[string]bool
 	http                *http.Client
 	transport           *http.Transport
+	certMu              sync.RWMutex
+	clientCert          tls.Certificate
+	lastRenewAttempt    time.Time
 	mu                  sync.Mutex
 	endpoints           []model.Endpoint
 	endpointsSet        bool
@@ -309,16 +317,23 @@ func (c *Client) connect(parent context.Context, id model.ID, updates chan model
 		}
 		return err
 	}
-	c.lastTarget = target.key
-	clear(c.failedTargets)
-	if err := c.cache.saveLastServer(target.key); err != nil {
-		conn.CloseNow()
-		return err
-	}
 	defer conn.CloseNow()
 	conn.SetReadLimit(maxSnapshotBytes)
+	confirmed := false
+	onConfig := func() error {
+		if confirmed {
+			return nil
+		}
+		if err := c.cache.saveLastServer(target.key); err != nil {
+			return err
+		}
+		c.lastTarget = target.key
+		clear(c.failedTargets)
+		confirmed = true
+		return nil
+	}
 	readerDone := make(chan error, 1)
-	go func() { readerDone <- c.readControl(ctx, conn, id, updates, acks) }()
+	go func() { readerDone <- c.readControl(ctx, conn, id, updates, acks, onConfig) }()
 
 	ticker := time.NewTicker(2 * time.Second)
 	defer ticker.Stop()
@@ -350,6 +365,7 @@ func (c *Client) connect(parent context.Context, id model.ID, updates chan model
 		case <-acks:
 			force = true
 		case <-ticker.C:
+			c.maybeRenewCertificate(ctx)
 		}
 		if c.options.Updater != nil {
 			c.mu.Lock()
@@ -401,7 +417,7 @@ func (c *Client) sendEndpoints(ctx context.Context, conn *websocket.Conn) error 
 	defer cancel()
 	return wsjson.Write(ctx, conn, model.ControlMessage{Type: "endpoints", Endpoints: endpoints})
 }
-func (c *Client) readControl(ctx context.Context, conn *websocket.Conn, id model.ID, updates chan model.Snapshot, acks chan struct{}) error {
+func (c *Client) readControl(ctx context.Context, conn *websocket.Conn, id model.ID, updates chan model.Snapshot, acks chan struct{}, onConfig func() error) error {
 	for {
 		var message model.ControlMessage
 		readCtx, stop := context.WithTimeout(ctx, 45*time.Second)
@@ -436,6 +452,11 @@ func (c *Client) readControl(ctx context.Context, conn *websocket.Conn, id model
 			}
 			if err := c.cache.SaveDirectory(message.Snapshot.Servers, c.options.Roots); err != nil {
 				return err
+			}
+			if onConfig != nil {
+				if err := onConfig(); err != nil {
+					return err
+				}
 			}
 			// Coalesce queued revisions, never the currently applying revision.
 			select {
@@ -528,14 +549,104 @@ func (c *Client) selectTarget() (controlTarget, error) {
 	if err != nil {
 		return controlTarget{}, err
 	}
+	c.setClientCert(cert)
 	roots := c.options.Roots
 	if len(reg.CA) > 0 {
 		roots = x509.NewCertPool()
 		roots.AppendCertsFromPEM(reg.CA)
 	}
 	c.transport.CloseIdleConnections()
-	c.transport = &http.Transport{TLSClientConfig: &tls.Config{RootCAs: roots, Certificates: []tls.Certificate{cert}, ServerName: selected.tlsName, MinVersion: tls.VersionTLS13}, DialContext: controltransport.DialContext(selected.transport, roots, selected.tlsName), TLSHandshakeTimeout: 3 * time.Second, ResponseHeaderTimeout: 4 * time.Second, MaxIdleConnsPerHost: 2}
+	c.transport = &http.Transport{
+		TLSClientConfig: &tls.Config{
+			RootCAs: roots,
+			GetClientCertificate: func(*tls.CertificateRequestInfo) (*tls.Certificate, error) {
+				current := c.getClientCert()
+				return &current, nil
+			},
+			ServerName: selected.tlsName,
+			MinVersion: tls.VersionTLS13,
+		},
+		DialContext:           controltransport.DialContext(selected.transport, roots, selected.tlsName),
+		TLSHandshakeTimeout:   3 * time.Second,
+		ResponseHeaderTimeout: 4 * time.Second,
+		MaxIdleConnsPerHost:   2,
+	}
 	c.http.Transport = c.transport
 	c.server = selected.origin
 	return *selected, nil
+}
+
+func (c *Client) setClientCert(cert tls.Certificate) {
+	c.certMu.Lock()
+	c.clientCert = cert
+	c.certMu.Unlock()
+}
+
+func (c *Client) getClientCert() tls.Certificate {
+	c.certMu.RLock()
+	cert := c.clientCert
+	c.certMu.RUnlock()
+	return cert
+}
+
+func (c *Client) maybeRenewCertificate(ctx context.Context) {
+	if !c.lastRenewAttempt.IsZero() && time.Since(c.lastRenewAttempt) < certRenewRetry {
+		return
+	}
+	cert := c.getClientCert()
+	if cert.Leaf == nil || time.Until(cert.Leaf.NotAfter) >= certRenewWindow {
+		return
+	}
+	c.lastRenewAttempt = time.Now()
+	if err := c.renewCertificate(ctx); err != nil {
+		c.options.Logger.Warn("agent certificate renewal failed", "error", err)
+		return
+	}
+}
+
+func (c *Client) renewCertificate(ctx context.Context) error {
+	csr, err := c.cache.CSR()
+	if err != nil {
+		return err
+	}
+	body, err := json.Marshal(map[string]any{"csr": csr})
+	if err != nil {
+		return err
+	}
+	requestCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
+	defer cancel()
+	req, err := http.NewRequestWithContext(requestCtx, http.MethodPost, c.server+"/api/v1/agent/renew", bytes.NewReader(body))
+	if err != nil {
+		return err
+	}
+	req.Header.Set("Content-Type", "application/json")
+	resp, err := c.http.Do(req)
+	if err != nil {
+		return err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return fmt.Errorf("certificate renewal rejected: HTTP %d", resp.StatusCode)
+	}
+	raw, err := io.ReadAll(io.LimitReader(resp.Body, 64<<10+1))
+	if err != nil {
+		return err
+	}
+	if len(raw) > 64<<10 {
+		return errors.New("renewal response too large")
+	}
+	var result struct {
+		Certificate []byte `json:"certificate"`
+	}
+	if err := json.Unmarshal(raw, &result); err != nil {
+		return err
+	}
+	newCert, agentID, err := c.cache.SaveCertificate(result.Certificate, c.options.Roots)
+	if err != nil {
+		return err
+	}
+	c.setClientCert(newCert)
+	c.transport.CloseIdleConnections()
+	c.options.Logger.Info("agent certificate renewed", "agent_id", agentID, "expires_at", newCert.Leaf.NotAfter)
+	return nil
 }

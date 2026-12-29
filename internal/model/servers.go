@@ -40,7 +40,7 @@ func (e ServerEndpoint) Validate() error {
 	}
 	address, addressErr := netip.ParseAddr(u.Hostname())
 	if addressErr == nil {
-		if address.IsUnspecified() || address.IsMulticast() || address.Is4In6() {
+		if address.IsUnspecified() || address.IsMulticast() || address.Is4In6() || address.Zone() != "" || address == netip.AddrFrom4([4]byte{255, 255, 255, 255}) {
 			return fmt.Errorf("server endpoint must be unicast")
 		}
 	} else if e.Source != Manual || !validHostname(u.Hostname()) {

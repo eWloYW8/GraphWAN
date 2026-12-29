@@ -25,6 +25,12 @@ func nativeDestroyPersistentInterface(name string, index int) error {
 	return destroyOpenBSDInterface(name, index)
 }
 
+type openBSDDescriptionRequest struct {
+	Name    [unix.IFNAMSIZ]byte
+	Buffer  *byte
+	Padding [16 - unsafe.Sizeof(uintptr(0))]byte
+}
+
 func nativeInterfaceDescription(name string, set string) (string, error) {
 	fd, err := unix.Socket(unix.AF_INET, unix.SOCK_DGRAM|unix.SOCK_CLOEXEC, 0)
 	if err != nil {
@@ -32,9 +38,8 @@ func nativeInterfaceDescription(name string, set string) (string, error) {
 	}
 	defer unix.Close(fd)
 	var buffer [64]byte // OpenBSD IFDESCRSIZE, includes the terminating NUL.
-	var request openBSDIfreq
+	request := openBSDDescriptionRequest{Buffer: &buffer[0]}
 	copy(request.Name[:], name)
-	*(*uintptr)(unsafe.Pointer(&request.Data[0])) = uintptr(unsafe.Pointer(&buffer[0]))
 	operation := uintptr(unix.SIOCGIFDESCR)
 	if set != "" {
 		if len(set) >= len(buffer) {

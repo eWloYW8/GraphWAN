@@ -8,6 +8,28 @@ import (
 const MaxAdvertisedSubnets = 64
 const MaxNetworkSubnets = 1024
 
+var reservedPrefixes = []netip.Prefix{
+	netip.MustParsePrefix("0.0.0.0/8"),
+	netip.MustParsePrefix("127.0.0.0/8"),
+	netip.MustParsePrefix("169.254.0.0/16"),
+	netip.MustParsePrefix("224.0.0.0/4"),
+	netip.MustParsePrefix("240.0.0.0/4"),
+	netip.MustParsePrefix("::/128"),
+	netip.MustParsePrefix("::1/128"),
+	netip.MustParsePrefix("::ffff:0:0/96"),
+	netip.MustParsePrefix("fe80::/10"),
+	netip.MustParsePrefix("ff00::/8"),
+}
+
+func overlapsReserved(p netip.Prefix) bool {
+	for _, r := range reservedPrefixes {
+		if p.Overlaps(r) {
+			return true
+		}
+	}
+	return false
+}
+
 // AutoRoutes is an explicit per-membership allowlist, not an accept-all policy.
 // Selections may outlive an advertisement; Agents install only current exports.
 func validateAutoRoutes(overlay netip.Prefix, node Node) error {
@@ -18,7 +40,7 @@ func validateAutoRoutes(overlay netip.Prefix, node Node) error {
 	for _, p := range node.AutoRoutes {
 		if !p.IsValid() || p != p.Masked() || p.Bits() == 0 || p.Addr().Is4In6() || p.Addr().Zone() != "" ||
 			p.Addr().BitLen() != overlay.Addr().BitLen() || p.Overlaps(overlay) ||
-			p.Addr().IsMulticast() || p.Addr().IsLoopback() || p.Addr().IsLinkLocalUnicast() || seen[p] {
+			(p.Bits() > 1 && overlapsReserved(p)) || seen[p] {
 			return fmt.Errorf("invalid or duplicate automatic subnet route %s", p)
 		}
 		for _, own := range node.AdvertisedSubnets {

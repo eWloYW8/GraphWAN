@@ -16,11 +16,14 @@ import (
 	"github.com/coder/websocket"
 	"github.com/eWloYW8/GraphWAN/internal/controltransport"
 	"github.com/eWloYW8/GraphWAN/internal/model"
+	"github.com/eWloYW8/GraphWAN/internal/pki"
 	"github.com/eWloYW8/GraphWAN/internal/store"
 )
 
 type clients struct {
 	mu         sync.Mutex
+	db         *store.Store
+	identity   Identity
 	roots      *x509.CertPool
 	cert       tls.Certificate
 	transports map[string]*http.Transport
@@ -40,8 +43,36 @@ func newClients(db *store.Store, identity Identity) (*clients, error) {
 	if !roots.AppendCertsFromPEM(state.ClusterCA) {
 		return nil, errors.New("invalid cluster trust")
 	}
-	return &clients{roots: roots, cert: cert, transports: map[string]*http.Transport{}, next: map[model.ID]string{}}, nil
+	return &clients{db: db, identity: identity, roots: roots, cert: cert, transports: map[string]*http.Transport{}, next: map[model.ID]string{}}, nil
 }
+
+func (c *clients) clientCertificate(*tls.CertificateRequestInfo) (*tls.Certificate, error) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if !needsCertRenewal(c.cert, time.Now()) {
+		cert := c.cert
+		return &cert, nil
+	}
+	if c.db != nil {
+		if ca, err := pki.Load(c.db); err == nil {
+			if csr, err := c.identity.CSR(); err == nil {
+				if pemCert, _, err := ca.IssueAgent(c.identity.ID, csr); err == nil {
+					updated := c.identity
+					updated.Certificate = pemCert
+					if fresh, err := updated.TLSCertificate(); err == nil {
+						if err := updated.Save(c.db); err == nil {
+							c.identity = updated
+							c.cert = fresh
+						}
+					}
+				}
+			}
+		}
+	}
+	cert := c.cert
+	return &cert, nil
+}
+
 func (c *clients) client(server model.Server, ep model.ServerEndpoint) *http.Client {
 	c.mu.Lock()
 	defer c.mu.Unlock()
@@ -54,7 +85,7 @@ func (c *clients) client(server model.Server, ep model.ServerEndpoint) *http.Cli
 			}
 			clear(c.transports)
 		}
-		tr = &http.Transport{TLSClientConfig: &tls.Config{RootCAs: c.roots, Certificates: []tls.Certificate{c.cert}, ServerName: server.TLSName(), MinVersion: tls.VersionTLS13}, DialContext: controltransport.DialContext(ep.Transport, c.roots, server.TLSName()), TLSHandshakeTimeout: 3 * time.Second, ResponseHeaderTimeout: 6 * time.Second, MaxIdleConnsPerHost: 4, IdleConnTimeout: 30 * time.Second}
+		tr = &http.Transport{TLSClientConfig: &tls.Config{RootCAs: c.roots, GetClientCertificate: c.clientCertificate, ServerName: server.TLSName(), MinVersion: tls.VersionTLS13}, DialContext: controltransport.DialContext(ep.Transport, c.roots, server.TLSName()), TLSHandshakeTimeout: 3 * time.Second, ResponseHeaderTimeout: 6 * time.Second, MaxIdleConnsPerHost: 4, IdleConnTimeout: 30 * time.Second}
 		c.transports[key] = tr
 	}
 	return &http.Client{Transport: tr, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}

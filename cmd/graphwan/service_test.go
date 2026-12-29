@@ -15,6 +15,8 @@ import (
 	"text/template"
 	"time"
 
+	"github.com/eWloYW8/GraphWAN/internal/model"
+	updater "github.com/eWloYW8/GraphWAN/internal/update"
 	"github.com/kardianos/service"
 )
 
@@ -127,5 +129,69 @@ func TestLinuxServiceArguments(t *testing.T) {
 				}
 			}
 		}
+	}
+}
+
+func TestSystemdHealthParsing(t *testing.T) {
+	healthy := "MainPID=4242\nNRestarts=0\nActiveState=active\nSubState=running\n"
+	pid, restarted, err := parseSystemdHealth(healthy, "")
+	if err != nil || restarted || pid != "4242" {
+		t.Fatalf("healthy unit rejected: pid=%q restarted=%v err=%v", pid, restarted, err)
+	}
+	if _, _, err := parseSystemdHealth(healthy, "4242"); err != nil {
+		t.Fatalf("stable PID rejected: %v", err)
+	}
+	if _, restarted, err := parseSystemdHealth(healthy, "9999"); err == nil || !restarted {
+		t.Fatalf("changed PID accepted: restarted=%v err=%v", restarted, err)
+	}
+	// systemd <235 omits NRestarts; empty value must still be accepted if active/running with valid MainPID.
+	if pid, restarted, err := parseSystemdHealth("MainPID=4242\nActiveState=active\nSubState=running\n", ""); err != nil || restarted || pid != "4242" {
+		t.Fatalf("systemd <235 output without NRestarts rejected: pid=%q restarted=%v err=%v", pid, restarted, err)
+	}
+	for _, tc := range []struct {
+		name, out string
+		restarted bool
+	}{
+		{"crash-loop activating", "MainPID=0\nNRestarts=1\nActiveState=activating\nSubState=auto-restart\n", true},
+		{"activating zero restarts", "MainPID=0\nNRestarts=0\nActiveState=activating\nSubState=auto-restart\n", false},
+		{"active exited", "MainPID=0\nNRestarts=0\nActiveState=active\nSubState=exited\n", false},
+		{"restarted active", "MainPID=5000\nNRestarts=2\nActiveState=active\nSubState=running\n", true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			_, restarted, err := parseSystemdHealth(tc.out, "")
+			if err == nil || restarted != tc.restarted {
+				t.Fatalf("got restarted=%v err=%v, want error & restarted=%v", restarted, err, tc.restarted)
+			}
+		})
+	}
+}
+
+func TestHelperConfigAndStaleLockReclaim(t *testing.T) {
+	dir := t.TempDir()
+	job := updateJob{
+		Receipt:   updater.Receipt{Name: "graphwan-agent", Executable: filepath.Join(dir, "graphwan"), Data: dir},
+		Request:   model.UpdateRequest{ID: model.NewID()},
+		Stage:     filepath.Join(dir, "stage"),
+		Helper:    "graphwan-update-test",
+		Directory: dir,
+	}
+	cfg := helperConfig(job)
+	if cfg.Option["RunAtLoad"] != false || cfg.Option["KeepAlive"] != false || cfg.Option["StartType"] != "manual" {
+		t.Fatalf("helperConfig permits boot persistence: %+v", cfg.Option)
+	}
+
+	lock := filepath.Join(dir, "graphwan.update-lock")
+	if err := acquireUpdateLock(lock); err != nil {
+		t.Fatalf("initial lock acquire failed: %v", err)
+	}
+	if err := acquireUpdateLock(lock); err == nil {
+		t.Fatal("fresh lock was erroneously reclaimed")
+	}
+	old := time.Now().Add(-30 * time.Minute)
+	if err := os.Chtimes(lock, old, old); err != nil {
+		t.Fatal(err)
+	}
+	if err := acquireUpdateLock(lock); err != nil {
+		t.Fatalf("stale lock (>25m) was not reclaimed: %v", err)
 	}
 }

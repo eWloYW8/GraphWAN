@@ -81,11 +81,24 @@ func (c *Cache) SaveDirectory(directory *model.ServerDirectory, roots *x509.Cert
 
 type controlTarget struct{ key, origin, transport, tlsName string }
 
+func canonicalTransport(kind string) string {
+	if kind == "" {
+		return "tcp"
+	}
+	return kind
+}
+
 func targets(reg Registration) []controlTarget {
+	fallback := controlTarget{key: reg.Server, origin: reg.Server, transport: reg.Transport}
 	if reg.Directory == nil {
-		return []controlTarget{{key: reg.Server, origin: reg.Server, transport: reg.Transport}}
+		if reg.Server == "" {
+			return nil
+		}
+		return []controlTarget{fallback}
 	}
 	out := []controlTarget{}
+	hasFallback := false
+	fallbackTransport := canonicalTransport(reg.Transport)
 	for _, server := range reg.Directory.Servers {
 		if server.Revoked {
 			continue
@@ -94,8 +107,15 @@ func targets(reg Registration) []controlTarget {
 			if ep.Source == model.Observed && time.Now().After(ep.ExpiresAt) {
 				continue
 			}
-			out = append(out, controlTarget{key: string(server.ID) + "/" + ep.URL, origin: ep.Origin(), transport: ep.Transport, tlsName: server.TLSName()})
+			origin := ep.Origin()
+			if reg.Server != "" && origin == reg.Server && canonicalTransport(ep.Transport) == fallbackTransport {
+				hasFallback = true
+			}
+			out = append(out, controlTarget{key: string(server.ID) + "/" + ep.URL, origin: origin, transport: ep.Transport, tlsName: server.TLSName()})
 		}
+	}
+	if reg.Server != "" && !hasFallback {
+		out = append(out, fallback)
 	}
 	return out
 }

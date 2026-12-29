@@ -94,7 +94,12 @@ func (r *Reconciler) Restore(ctx context.Context) error {
 			return err
 		}
 		r.status(desired.Revision, nil)
-		return r.restoreRoutes(desired.Revision)
+		if err := r.restoreRoutes(desired.Revision); err != nil {
+			failure := &ApplyError{Err: fmt.Errorf("restore live routes: %w", err)}
+			r.failure(failure)
+			return failure
+		}
+		return nil
 	}
 	failure := &ApplyError{Err: err}
 	if applied != nil && applied.Revision != desired.Revision {
@@ -102,7 +107,12 @@ func (r *Reconciler) Restore(ctx context.Context) error {
 			return errors.Join(failure, fmt.Errorf("restore prior configuration: %w", err))
 		}
 		r.status(applied.Revision, failure)
-		return r.restoreRoutes(applied.Revision)
+		if err := r.restoreRoutes(applied.Revision); err != nil {
+			combined := &ApplyError{Err: errors.Join(failure.Err, fmt.Errorf("restore live routes: %w", err))}
+			r.failure(combined)
+			return combined
+		}
+		return nil
 	}
 	r.failure(failure)
 	return failure
@@ -131,6 +141,14 @@ func (r *Reconciler) Accept(ctx context.Context, snapshot model.Snapshot) error 
 	if err := r.cache.MarkApplied(snapshot); err != nil {
 		r.failure(err)
 		return err
+	}
+	if provider, ok := r.runtime.(interface{ LiveRoutes() *model.RouteUpdate }); ok {
+		if carried := provider.LiveRoutes(); carried != nil && carried.Revision == snapshot.Revision {
+			if err := r.cache.saveRoutes(*carried); err != nil {
+				r.failure(err)
+				return err
+			}
+		}
 	}
 	r.status(snapshot.Revision, nil)
 	return nil

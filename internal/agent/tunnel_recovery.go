@@ -1,6 +1,7 @@
 package agent
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"maps"
@@ -128,13 +129,17 @@ func (r *DataPlane) repairTunnels(now time.Time) {
 		next.devices[network.ID] = replacement
 		if err := r.gateway.Apply(r.ctx, state.snapshot.AgentID, gatewayEntries(&next)); err != nil {
 			device.Close()
+			old.backoff = min(30*time.Second, 2*old.backoff)
 			old.retryAt = time.Now().Add(old.backoff)
 			old.failure.Store(&tunnelFailure{err: fmt.Errorf("restore gateway: %w", err)})
 			continue
 		}
 		if err := r.autoRoutes.Apply(autoRouteEntries(&next)); err != nil {
-			rollback := r.gateway.Apply(r.ctx, state.snapshot.AgentID, gatewayEntries(state))
+			rollbackCtx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+			rollback := r.gateway.Apply(rollbackCtx, state.snapshot.AgentID, gatewayEntries(state))
+			cancel()
 			device.Close()
+			old.backoff = min(30*time.Second, 2*old.backoff)
 			old.retryAt = time.Now().Add(old.backoff)
 			old.failure.Store(&tunnelFailure{err: fmt.Errorf("restore automatic subnet routes: %w", errors.Join(err, rollback))})
 			continue

@@ -23,12 +23,21 @@ type tunnelConn struct {
 	net.Conn
 	local, remote net.Addr
 	done          chan struct{}
+	sendDone      chan struct{}
+	recvDone      chan struct{}
 	stop          func()
 }
 
 func byteTunnel(send func([]byte) error, receive func() ([]byte, error), closeTransport func(), local, remote net.Addr) *tunnelConn {
 	app, pump := net.Pipe()
-	c := &tunnelConn{Conn: app, local: local, remote: remote, done: make(chan struct{})}
+	c := &tunnelConn{
+		Conn:     app,
+		local:    local,
+		remote:   remote,
+		done:     make(chan struct{}),
+		sendDone: make(chan struct{}),
+		recvDone: make(chan struct{}),
+	}
 	c.stop = sync.OnceFunc(func() {
 		app.Close()
 		pump.Close()
@@ -36,6 +45,7 @@ func byteTunnel(send func([]byte) error, receive func() ([]byte, error), closeTr
 		closeTransport()
 	})
 	go func() {
+		defer close(c.sendDone)
 		defer c.stop()
 		buf := make([]byte, maxChunk)
 		for {
@@ -49,6 +59,7 @@ func byteTunnel(send func([]byte) error, receive func() ([]byte, error), closeTr
 		}
 	}()
 	go func() {
+		defer close(c.recvDone)
 		defer c.stop()
 		for {
 			buf, err := receive()
@@ -61,6 +72,11 @@ func byteTunnel(send func([]byte) error, receive func() ([]byte, error), closeTr
 		}
 	}()
 	return c
+}
+
+func (c *tunnelConn) wait() {
+	<-c.sendDone
+	<-c.recvDone
 }
 
 func (c *tunnelConn) Close() error         { c.stop(); return nil }

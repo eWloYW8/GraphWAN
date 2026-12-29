@@ -10,7 +10,7 @@ StateDirectory=graphwan-agent
 StateDirectoryMode=0700
 UMask=0077
 EnvironmentFile=/etc/graphwan/agent.env
-ExecStart=/usr/local/bin/graphwan agent --data-dir /var/lib/graphwan-agent --server ${GRAPHWAN_SERVER} --ca ${GRAPHWAN_CA} --name ${GRAPHWAN_NAME}
+ExecStart=/usr/local/bin/graphwan agent --data-dir /var/lib/graphwan-agent --server "${GRAPHWAN_SERVER}" --ca "${GRAPHWAN_CA}" --name "${GRAPHWAN_NAME}"
 Restart=on-failure
 RestartSec=5s
 TimeoutStopSec=30s
@@ -18,7 +18,7 @@ NoNewPrivileges=yes
 PrivateTmp=yes
 ProtectSystem=strict
 ProtectHome=yes
-ProtectKernelTunables=yes
+# Linux gateway mode enables net.ipv4.ip_forward / net.ipv6.conf.all.forwarding under /proc/sys.
 ProtectKernelModules=yes
 ProtectControlGroups=yes
 RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6 AF_NETLINK

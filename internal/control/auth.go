@@ -108,7 +108,14 @@ func (a *auth) allowAttempt(r *http.Request) bool {
 	v, exists := a.attempts[host]
 	if !exists {
 		if len(a.attempts) >= 4096 {
-			return false
+			var oldest string
+			var earliest time.Time
+			for key, entry := range a.attempts {
+				if oldest == "" || entry.Until.Before(earliest) {
+					oldest, earliest = key, entry.Until
+				}
+			}
+			delete(a.attempts, oldest)
 		}
 		v.Until = now.Add(time.Minute)
 	}

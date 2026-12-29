@@ -52,6 +52,7 @@ func (s Snapshot) Validate(agentID ID) error {
 	prefixes := []netip.Prefix{}
 	autoRoutes := map[netip.Prefix]bool{}
 	identities := map[ID][]byte{}
+	wgKeys := map[string]bool{}
 	for _, n := range s.Networks {
 		if err := addID(n.ID); err != nil {
 			return err
@@ -59,7 +60,7 @@ func (s Snapshot) Validate(agentID ID) error {
 		if err := validateName(n.Name); err != nil {
 			return err
 		}
-		if !n.CIDR.IsValid() || n.CIDR != n.CIDR.Masked() || n.CIDR.Addr().Is4In6() || n.CIDR.Addr().IsMulticast() || n.CIDR.Bits() == 0 {
+		if !n.CIDR.IsValid() || n.CIDR != n.CIDR.Masked() || n.CIDR.Addr().Is4In6() || n.CIDR.Bits() == 0 || overlapsReserved(n.CIDR) {
 			return fmt.Errorf("invalid network prefix")
 		}
 		for _, p := range prefixes {
@@ -134,11 +135,18 @@ func (s Snapshot) Validate(agentID ID) error {
 				return fmt.Errorf("peer is absent from address directory")
 			}
 			if p.Node.WireGuard != nil {
+				if err := validateName(p.Node.Name); err != nil {
+					return err
+				}
 				if err := p.Node.WireGuard.Validate(); err != nil {
 					return err
 				}
+				if wgKeys[p.Node.WireGuard.PublicKey] {
+					return fmt.Errorf("duplicate WireGuard public key")
+				}
+				wgKeys[p.Node.WireGuard.PublicKey] = true
 				decoded, _ := base64.StdEncoding.DecodeString(p.Node.WireGuard.PublicKey)
-				if p.Node.AgentID != "" || len(p.Node.AdvertisedSubnets) != 0 || len(subnetDirectory[p.Node.ID]) != 0 || len(p.Endpoints) != 0 || !bytes.Equal(decoded, p.PublicKey) {
+				if p.Node.AgentID != "" || len(p.Node.AdvertisedSubnets) != 0 || len(p.Node.AutoRoutes) != 0 || len(subnetDirectory[p.Node.ID]) != 0 || len(p.Endpoints) != 0 || !bytes.Equal(decoded, p.PublicKey) {
 					return fmt.Errorf("invalid WireGuard peer")
 				}
 			} else {

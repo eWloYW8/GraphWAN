@@ -11,6 +11,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/coder/websocket"
 	"github.com/eWloYW8/GraphWAN/internal/cluster"
@@ -114,6 +115,7 @@ func New(db *store.Store, options Options) (*Server, error) {
 	s.mux.HandleFunc("DELETE /api/v1/agents/{id}", auth.require(s.deleteAgent))
 	s.mux.HandleFunc("POST /api/v1/enrollment-tokens", auth.require(s.createEnrollmentToken))
 	s.mux.HandleFunc("POST /api/v1/enroll", s.enroll)
+	s.mux.HandleFunc("POST /api/v1/agent/renew", s.renewAgent)
 	s.mux.HandleFunc("GET /api/v1/agent/control", s.agentControl)
 	s.mux.HandleFunc("GET /api/v1/telemetry", auth.require(s.getTelemetry))
 	s.mux.HandleFunc("GET /api/v1/events", auth.require(s.events))
@@ -194,30 +196,31 @@ func (s *Server) internal(w http.ResponseWriter, err error) {
 
 var errNotFound = errors.New("resource not found")
 
-func (s *Server) change(w http.ResponseWriter, r *http.Request, status int, fn func(*model.State) error) {
+func (s *Server) change(w http.ResponseWriter, r *http.Request, status int, fn func(*model.State) error) bool {
 	expected, ok := revision(w, r)
 	if !ok {
-		return
+		return false
 	}
 	state, err := s.db.Update(expected, fn)
 	if errors.Is(err, store.ErrUnavailable) {
 		s.internal(w, err)
-		return
+		return false
 	}
 	if errors.Is(err, store.ErrConflict) {
 		fail(w, 409, "configuration changed; reload and retry")
-		return
+		return false
 	}
 	if errors.Is(err, errNotFound) {
 		fail(w, 404, err.Error())
-		return
+		return false
 	}
 	if err != nil {
 		fail(w, 422, err.Error())
-		return
+		return false
 	}
 	s.notify()
 	stateResponse(w, status, state)
+	return true
 }
 func newIDs(n *model.Network) {
 	if n.ID == "" {
@@ -274,6 +277,12 @@ func (s *Server) putNetwork(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	newIDs(&n)
+	if n.Nodes == nil {
+		n.Nodes = []model.Node{}
+	}
+	if n.Edges == nil {
+		n.Edges = []model.Edge{}
+	}
 	s.change(w, r, 200, func(state *model.State) error {
 		for i := range state.Networks {
 			if state.Networks[i].ID == n.ID {
@@ -330,17 +339,24 @@ func (s *Server) patchAgent(w http.ResponseWriter, r *http.Request) {
 			}
 			if in.ManualEndpoints != nil {
 				endpoints := []model.Endpoint{}
-				for _, e := range a.Endpoints {
-					if e.Source != model.Manual {
-						endpoints = append(endpoints, e)
-					}
-				}
+				urls := map[string]bool{}
 				for _, e := range *in.ManualEndpoints {
 					e.Source = model.Manual
+					e.ExpiresAt = time.Time{}
 					if e.ID == "" {
 						e.ID = model.NewID()
 					}
+					if urls[e.URL] {
+						return errors.New("duplicate endpoint URL")
+					}
+					urls[e.URL] = true
 					endpoints = append(endpoints, e)
+				}
+				for _, e := range a.Endpoints {
+					if e.Source != model.Manual && !urls[e.URL] && len(endpoints) < model.MaxEndpoints {
+						urls[e.URL] = true
+						endpoints = append(endpoints, e)
+					}
 				}
 				a.Endpoints = endpoints
 			}
@@ -350,8 +366,8 @@ func (s *Server) patchAgent(w http.ResponseWriter, r *http.Request) {
 	})
 }
 func (s *Server) deleteAgent(w http.ResponseWriter, r *http.Request) {
-	s.change(w, r, 200, func(state *model.State) error {
-		id := model.ID(r.PathValue("id"))
+	id := model.ID(r.PathValue("id"))
+	if !s.change(w, r, 200, func(state *model.State) error {
 		found := false
 		for i, a := range state.Agents {
 			if a.ID == id {
@@ -400,7 +416,12 @@ func (s *Server) deleteAgent(w http.ResponseWriter, r *http.Request) {
 			n.PruneGroups()
 		}
 		return nil
-	})
+	}) {
+		return
+	}
+	s.mu.Lock()
+	delete(s.statuses, id)
+	s.mu.Unlock()
 }
 
 func bearer(r *http.Request) string {

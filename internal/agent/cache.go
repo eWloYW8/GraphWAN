@@ -128,6 +128,55 @@ func (c *Cache) SaveRegistration(reg Registration) error {
 		return b.Put([]byte("registration"), raw)
 	})
 }
+func (c *Cache) SaveCertificate(certPEM []byte, roots *x509.CertPool) (tls.Certificate, model.ID, error) {
+	var newCert tls.Certificate
+	var agentID model.ID
+	err := c.db.Update(func(tx *bolt.Tx) error {
+		b := tx.Bucket(agentBucket)
+		prior := b.Get([]byte("registration"))
+		if prior == nil {
+			return errors.New("missing registration")
+		}
+		var reg Registration
+		if err := json.Unmarshal(prior, &reg); err != nil {
+			return err
+		}
+		currentCert, err := c.TLSCertificate(reg)
+		if err != nil {
+			return err
+		}
+		updated := reg
+		updated.Certificate = bytes.Clone(certPEM)
+		cert, err := c.TLSCertificate(updated)
+		if err != nil {
+			return err
+		}
+		if !cert.Leaf.NotAfter.After(currentCert.Leaf.NotAfter) {
+			return errors.New("renewed certificate does not extend expiry")
+		}
+		verifyRoots := roots
+		if len(updated.CA) > 0 {
+			verifyRoots = x509.NewCertPool()
+			if !verifyRoots.AppendCertsFromPEM(updated.CA) {
+				return errors.New("invalid cached CA")
+			}
+		}
+		if _, err := cert.Leaf.Verify(x509.VerifyOptions{Roots: verifyRoots, KeyUsages: []x509.ExtKeyUsage{x509.ExtKeyUsageClientAuth}}); err != nil {
+			return fmt.Errorf("verify renewed agent certificate: %w", err)
+		}
+		raw, err := json.Marshal(updated)
+		if err != nil {
+			return err
+		}
+		if err := b.Put([]byte("registration"), raw); err != nil {
+			return err
+		}
+		newCert, agentID = cert, updated.AgentID
+		return nil
+	})
+	return newCert, agentID, err
+}
+
 func (c *Cache) TLSCertificate(reg Registration) (tls.Certificate, error) {
 	block, rest := pem.Decode(reg.Certificate)
 	if block == nil || block.Type != "CERTIFICATE" || len(bytes.TrimSpace(rest)) != 0 {

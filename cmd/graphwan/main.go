@@ -184,7 +184,9 @@ func serveController(ctx context.Context, listen, data, hosts string, insecure b
 		runtime.Close()
 	}
 	if carriers != nil {
-		carriers.Close()
+		shutdown, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		carriers.Shutdown(shutdown)
+		cancel()
 		err = <-done
 		carriers.Wait()
 	} else {

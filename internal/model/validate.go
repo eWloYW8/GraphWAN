@@ -55,8 +55,11 @@ func (e Endpoint) Validate() error {
 	}
 	addr, addrErr := netip.ParseAddr(u.Hostname())
 	if addrErr == nil {
-		if addr.IsUnspecified() || addr.IsMulticast() || addr.Is4In6() {
+		if addr.IsUnspecified() || addr.IsMulticast() || addr.Is4In6() || addr == netip.AddrFrom4([4]byte{255, 255, 255, 255}) {
 			return fmt.Errorf("endpoint must contain a unicast address")
+		}
+		if addr.Zone() != "" && (e.Source == Observed || !addr.IsLinkLocalUnicast()) {
+			return fmt.Errorf("endpoint zone is only valid for link-local interface or manual addresses")
 		}
 	} else if e.Source != Manual || !validHostname(u.Hostname()) {
 		return fmt.Errorf("invalid endpoint hostname")
@@ -223,7 +226,7 @@ func (s State) Validate() error {
 		if err := validateName(n.Name); err != nil {
 			return fmt.Errorf("network %s: %w", n.ID, err)
 		}
-		if !n.CIDR.IsValid() || n.CIDR != n.CIDR.Masked() || n.CIDR.Addr().Is4In6() || n.CIDR.Addr().IsMulticast() || n.CIDR.Bits() == 0 {
+		if !n.CIDR.IsValid() || n.CIDR != n.CIDR.Masked() || n.CIDR.Addr().Is4In6() || n.CIDR.Bits() == 0 || overlapsReserved(n.CIDR) {
 			return fmt.Errorf("network %s: CIDR must be canonical unicast and not a default route", n.ID)
 		}
 		if n.MTU < DefaultMTU || n.MTU > MaxMTU {

@@ -79,13 +79,27 @@ type Manager struct {
 	ctx     context.Context
 }
 
+const staleInstallTimeout = 25 * time.Minute
+
+func expireStaleInstall(data string, j Journal) Journal {
+	if j.Status.Phase == "installing" && time.Since(j.Status.UpdatedAt) > staleInstallTimeout {
+		j.Status.Phase = "failed"
+		j.Status.Error = "previous update interrupted; request a new update"
+		j.Status.UpdatedAt = time.Now().UTC()
+		_ = SaveJournal(data, j)
+	}
+	return j
+}
+
 func NewManager(ctx context.Context, r Receipt, version string, install Installer) *Manager {
 	j := ReadJournal(r.Data)
-	if j.Status.Phase == "downloading" || j.Status.Phase == "installing" && time.Since(j.Status.UpdatedAt) > 25*time.Minute {
+	if j.Status.Phase == "downloading" {
 		j.Status.Phase = "failed"
 		j.Status.Error = "previous update interrupted; request a new update"
 		j.Status.UpdatedAt = time.Now().UTC()
 		_ = SaveJournal(r.Data, j)
+	} else {
+		expireStaleInstall(r.Data, j)
 	}
 	return &Manager{ctx: ctx, receipt: r, version: version, install: install}
 }
@@ -93,6 +107,9 @@ func (m *Manager) Status() *model.UpdateStatus {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	j := ReadJournal(m.receipt.Data)
+	if !m.busy {
+		j = expireStaleInstall(m.receipt.Data, j)
+	}
 	s := j.Status
 	s.Managed = true
 	s.Service = m.receipt.Name
@@ -104,6 +121,9 @@ func (m *Manager) Start(req model.UpdateRequest, client *http.Client, origin str
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	j := ReadJournal(m.receipt.Data)
+	if !m.busy {
+		j = expireStaleInstall(m.receipt.Data, j)
+	}
 	if j.Seen[req.ID] {
 		client.CloseIdleConnections()
 		return nil
@@ -159,6 +179,7 @@ func (m *Manager) Poll(newClient func() *http.Client, origin string) {
 func (m *Manager) perform(ctx context.Context, req model.UpdateRequest, client *http.Client, origin string) error {
 	local := req.Asset.Version == ""
 	releases := New("")
+	defer releases.Client.CloseIdleConnections()
 	if local {
 		var err error
 		if req.Source == "github" {

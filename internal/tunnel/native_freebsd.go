@@ -30,6 +30,11 @@ type freeBSDIfreq struct {
 	Data [16]byte
 }
 
+type freeBSDDevice struct {
+	*framedDevice
+	index int
+}
+
 func interfaceIOCTL(fd int, op uintptr, req *freeBSDIfreq) error {
 	_, _, errno := unix.Syscall(unix.SYS_IOCTL, uintptr(fd), op, uintptr(unsafe.Pointer(req)))
 	if errno != 0 {
@@ -124,10 +129,10 @@ func Open(config Config) (Device, error) {
 		return nil, err
 	}
 	success = true
-	return device, nil
+	return &freeBSDDevice{framedDevice: device, index: index}, nil
 }
 
-func (d *framedDevice) SetMTU(mtu int) error {
+func (d *freeBSDDevice) SetMTU(mtu int) error {
 	d.configMu.Lock()
 	defer d.configMu.Unlock()
 	config := d.config
@@ -135,13 +140,13 @@ func (d *framedDevice) SetMTU(mtu int) error {
 	return d.reconfigureLocked(config)
 }
 
-func (d *framedDevice) Reconfigure(config Config) error {
+func (d *freeBSDDevice) Reconfigure(config Config) error {
 	d.configMu.Lock()
 	defer d.configMu.Unlock()
 	return d.reconfigureLocked(config)
 }
 
-func (d *framedDevice) reconfigureLocked(config Config) error {
+func (d *freeBSDDevice) reconfigureLocked(config Config) error {
 	if d.closed {
 		return os.ErrClosed
 	}
@@ -175,28 +180,10 @@ func (d *framedDevice) reconfigureLocked(config Config) error {
 		return fmt.Errorf("%w: owned TUN was renamed", ErrUnavailable)
 	}
 	ops := configOperations{
-		setMTU: d.setMTULocked,
-		addresses: func() ([]netip.Prefix, error) {
-			iface, err := net.InterfaceByName(d.config.Name)
-			if err != nil {
-				return nil, err
-			}
-			addresses, err := iface.Addrs()
-			if err != nil {
-				return nil, err
-			}
-			var prefixes []netip.Prefix
-			for _, address := range addresses {
-				prefix, err := netip.ParsePrefix(address.String())
-				if err != nil {
-					return nil, err
-				}
-				prefixes = append(prefixes, prefix)
-			}
-			return prefixes, nil
-		},
-		add:    func(address netip.Prefix) error { return freeBSDAddress(d.config.Name, address, "alias") },
-		remove: func(address netip.Prefix) error { return freeBSDAddress(d.config.Name, address, "delete") },
+		setMTU:    d.setMTULocked,
+		addresses: func() ([]netip.Prefix, error) { return bsdInterfaceAddresses(d.config.Name) },
+		add:       func(address netip.Prefix) error { return freeBSDAddress(d.config.Name, address, "alias") },
+		remove:    func(address netip.Prefix) error { return freeBSDAddress(d.config.Name, address, "delete") },
 	}
 	if err := changeConfig(d.config, config, ops); err != nil {
 		return err
@@ -215,7 +202,7 @@ func freeBSDAddress(name string, address netip.Prefix, operation string) error {
 
 // Use a single kernel operation so a failed MTU update cannot partially apply.
 // The caller holds configMu and publishes the config only after all edits succeed.
-func (d *framedDevice) setMTULocked(mtu int) error {
+func (d *freeBSDDevice) setMTULocked(mtu int) error {
 	raw, err := d.file.SyscallConn()
 	if err != nil {
 		return err
@@ -247,4 +234,19 @@ func (d *framedDevice) setMTULocked(mtu int) error {
 		return ioctlError
 	}
 	return nil
+}
+
+func (d *freeBSDDevice) routes() subnetRoutes {
+	command := func(operation string, prefix netip.Prefix) error {
+		family := "-inet"
+		if prefix.Addr().Is6() {
+			family = "-inet6"
+		}
+		return interfaceCommand("/sbin/route", "-n", operation, family, "-net", prefix.String(), "-interface", d.config.Name)
+	}
+	return subnetRoutes{index: d.index,
+		list:   func(prefix netip.Prefix) ([]routeEntry, error) { return bsdRoutes(prefix, 0) },
+		add:    func(prefix netip.Prefix) error { return command("add", prefix) },
+		remove: func(prefix netip.Prefix) error { return command("delete", prefix) },
+	}
 }

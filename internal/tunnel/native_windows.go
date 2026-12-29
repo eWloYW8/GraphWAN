@@ -305,11 +305,20 @@ func (d *windowsDevice) routes() subnetRoutes {
 			}
 			var result []routeEntry
 			for _, row := range rows {
-				// Windows permits routes on several LUIDs for the same prefix.
-				// Both inspection and mutation are confined to this owned LUID.
-				if row.InterfaceLUID == d.luid && row.NextHop.Addr().IsUnspecified() {
-					result = append(result, routeEntry{prefix: row.DestinationPrefix.Prefix(), index: d.index, usable: true})
+				p := row.DestinationPrefix.Prefix()
+				if !p.IsValid() {
+					continue
 				}
+				p = p.Masked()
+				if row.InterfaceLUID == d.luid {
+					if row.NextHop.Addr().IsUnspecified() {
+						result = append(result, routeEntry{prefix: p, index: d.index, usable: true})
+					}
+					continue
+				}
+				// Surface routes on other interfaces so owned() detects conflicts
+				// instead of silently installing a competing metric-0 route.
+				result = append(result, routeEntry{prefix: p, index: int(row.InterfaceIndex), usable: true})
 			}
 			return result, nil
 		},

@@ -10,6 +10,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"regexp"
+	"runtime"
 	"slices"
 	"strings"
 	"time"
@@ -28,6 +29,7 @@ type Manager struct {
 	id          model.ID
 	entries     []Entry
 	initialized bool
+	configured  bool
 	dirty       bool
 }
 
@@ -58,18 +60,33 @@ func (m *Manager) Apply(ctx context.Context, id model.ID, entries []Entry) error
 	if m.initialized && !m.dirty && slices.Equal(m.entries, next) {
 		return nil
 	}
+	if !m.configured && !m.dirty && !automatic(next) && skipInitialEmptyApply {
+		m.id = id
+		m.entries = next
+		m.initialized = true
+		return nil
+	}
+	hadConfigured := m.configured
 	m.id = id
 	m.initialized = true
-	if err := applyPlatform(ctx, id, next); err != nil {
+	if err := applyPlatform(ctx, id, next, hadConfigured); err != nil {
 		// Restore owned rules after partial command failures, never disable shared
 		// forwarding settings that another application may now rely on.
+		if !automatic(next) && !automatic(m.entries) {
+			m.dirty = true
+			return err
+		}
 		recovery, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 		defer cancel()
-		rollback := applyPlatform(recovery, id, m.entries)
+		rollback := applyPlatform(recovery, id, m.entries, hadConfigured || automatic(next))
 		m.dirty = rollback != nil
+		if rollback != nil && automatic(next) {
+			m.configured = true
+		}
 		return errors.Join(err, rollback)
 	}
 	m.entries, m.initialized = next, true
+	m.configured = automatic(next)
 	m.dirty = false
 	return nil
 }
@@ -92,17 +109,86 @@ func automatic(entries []Entry) bool {
 	return false
 }
 
-// Resolve administrative tools even when a foreground user's PATH lacks sbin.
+func isUnavailable(output string) bool {
+	lower := strings.ToLower(output)
+	return strings.Contains(lower, "operation not permitted") ||
+		strings.Contains(lower, "permission denied") ||
+		strings.Contains(lower, "protocol not supported") ||
+		strings.Contains(lower, "address family not supported") ||
+		strings.Contains(lower, "operation not supported")
+}
+
+// Resolve administrative tools from fixed system paths before falling back to PATH.
 func tool(name string) (string, error) {
+	if runtime.GOOS != "windows" {
+		for _, dir := range []string{"/usr/sbin", "/sbin", "/usr/bin", "/bin"} {
+			if p, err := exec.LookPath(filepath.Join(dir, name)); err == nil {
+				return p, nil
+			}
+		}
+	}
 	if p, err := exec.LookPath(name); err == nil {
 		return p, nil
 	}
-	for _, dir := range []string{"/usr/sbin", "/sbin", "/usr/bin", "/bin"} {
-		if p, err := exec.LookPath(filepath.Join(dir, name)); err == nil {
-			return p, nil
+	return "", fmt.Errorf("automatic gateway requires %s", name)
+}
+
+func effectivePrefixes(entries []Entry, target Entry) []netip.Prefix {
+	prefixes := []netip.Prefix{target.Subnet.Masked()}
+	for _, other := range entries {
+		if other.Interface != target.Interface || other.Mode != model.GatewayOff {
+			continue
+		}
+		if other.Subnet.Bits() <= target.Subnet.Bits() || !target.Subnet.Overlaps(other.Subnet) {
+			continue
+		}
+		var next []netip.Prefix
+		for _, p := range prefixes {
+			next = append(next, subtractPrefix(p, other.Subnet)...)
+		}
+		prefixes = next
+	}
+	return prefixes
+}
+
+func subtractPrefix(outer, cut netip.Prefix) []netip.Prefix {
+	outer, cut = outer.Masked(), cut.Masked()
+	if outer.Addr().Is4() != cut.Addr().Is4() || !outer.Overlaps(cut) {
+		return []netip.Prefix{outer}
+	}
+	if cut.Bits() <= outer.Bits() {
+		return nil
+	}
+	var out []netip.Prefix
+	cur := outer
+	for cur.Bits() < cut.Bits() {
+		left, right := splitPrefix(cur)
+		if left.Overlaps(cut) {
+			out = append(out, right)
+			cur = left
+		} else {
+			out = append(out, left)
+			cur = right
 		}
 	}
-	return "", fmt.Errorf("automatic gateway requires %s", name)
+	return out
+}
+
+func splitPrefix(p netip.Prefix) (netip.Prefix, netip.Prefix) {
+	bits := p.Bits()
+	addr := p.Addr()
+	if addr.Is4() {
+		raw := addr.As4()
+		left := netip.PrefixFrom(netip.AddrFrom4(raw), bits+1).Masked()
+		raw[bits/8] |= 1 << (7 - uint(bits%8))
+		right := netip.PrefixFrom(netip.AddrFrom4(raw), bits+1).Masked()
+		return left, right
+	}
+	raw := addr.As16()
+	left := netip.PrefixFrom(netip.AddrFrom16(raw), bits+1).Masked()
+	raw[bits/8] |= 1 << (7 - uint(bits%8))
+	right := netip.PrefixFrom(netip.AddrFrom16(raw), bits+1).Masked()
+	return left, right
 }
 
 func command(ctx context.Context, name, input string, args ...string) (string, error) {

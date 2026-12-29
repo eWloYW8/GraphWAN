@@ -2,6 +2,7 @@ package gateway
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"os"
 	"strings"
@@ -9,18 +10,28 @@ import (
 	"github.com/eWloYW8/GraphWAN/internal/model"
 )
 
-func applyPlatform(ctx context.Context, id model.ID, entries []Entry) error {
+const skipInitialEmptyApply = false
+
+func isNFTTableNotFound(output string) bool {
+	return strings.Contains(strings.ToLower(output), "no such file or directory")
+}
+
+func applyPlatform(ctx context.Context, id model.ID, entries []Entry, configured bool) error {
 	name := "graphwan_" + string(id)
 	if !automatic(entries) {
-		if err := compatibilityForwarding(ctx, id, nil); err != nil {
-			return err
-		}
+		compatErr := compatibilityForwarding(ctx, id, nil, configured)
 		// No dependency on nft for Agents that have never configured a gateway.
-		if _, err := command(ctx, "nft", "", "list", "table", "inet", name); err != nil {
-			return nil
+		if _, err := tool("nft"); err != nil {
+			return compatErr
+		}
+		if out, err := command(ctx, "nft", "", "list", "table", "inet", name); err != nil {
+			if ctx.Err() == nil && (isNFTTableNotFound(out) || (!configured && isUnavailable(out))) {
+				return compatErr
+			}
+			return errors.Join(compatErr, err)
 		}
 		_, err := command(ctx, "nft", "", "delete", "table", "inet", name)
-		return err
+		return errors.Join(compatErr, err)
 	}
 	// Validate the complete transaction before changing shared forwarding flags.
 	script := linuxRules(name, entries)
@@ -50,7 +61,7 @@ func applyPlatform(ctx context.Context, id model.ID, entries []Entry) error {
 	if _, err := command(ctx, "nft", script, "-f", "-"); err != nil {
 		return err
 	}
-	return compatibilityForwarding(ctx, id, entries)
+	return compatibilityForwarding(ctx, id, entries, configured)
 }
 
 // Replacing a dedicated table is one atomic nft transaction. iifname in the NAT
@@ -65,13 +76,19 @@ func linuxRules(name string, entries []Entry) string {
 		if e.Overlay.Addr().Is4() {
 			family = "ip"
 		}
-		action := "accept"
-		if e.Mode == model.GatewayOff {
-			action = "return"
+		switch e.Mode {
+		case model.GatewayOff:
+			fmt.Fprintf(&b, "add rule inet %s forward iifname %q %s daddr %s return\n", name, e.Interface, family, e.Subnet)
+			fmt.Fprintf(&b, "add rule inet %s forward oifname %q %s saddr %s return\n", name, e.Interface, family, e.Subnet)
+		case model.GatewaySNAT:
+			fmt.Fprintf(&b, "add rule inet %s forward iifname %q %s daddr %s accept\n", name, e.Interface, family, e.Subnet)
+			fmt.Fprintf(&b, "add rule inet %s forward oifname %q %s saddr %s ct state established,related accept\n", name, e.Interface, family, e.Subnet)
+			fmt.Fprintf(&b, "add rule inet %s forward oifname %q %s saddr %s return\n", name, e.Interface, family, e.Subnet)
+		default:
+			fmt.Fprintf(&b, "add rule inet %s forward iifname %q %s daddr %s accept\n", name, e.Interface, family, e.Subnet)
+			fmt.Fprintf(&b, "add rule inet %s forward oifname %q %s saddr %s accept\n", name, e.Interface, family, e.Subnet)
 		}
-		fmt.Fprintf(&b, "add rule inet %s forward iifname %q %s daddr %s %s\n", name, e.Interface, family, e.Subnet, action)
-		fmt.Fprintf(&b, "add rule inet %s forward oifname %q %s saddr %s %s\n", name, e.Interface, family, e.Subnet, action)
-		action = "return"
+		action := "return"
 		if e.Mode == model.GatewaySNAT {
 			action = "masquerade"
 		}

@@ -1,4 +1,4 @@
-//go:build darwin || openbsd || netbsd || dragonfly
+//go:build darwin || freebsd || openbsd || netbsd || dragonfly
 
 package tunnel
 

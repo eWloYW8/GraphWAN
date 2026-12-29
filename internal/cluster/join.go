@@ -14,6 +14,7 @@ import (
 	"errors"
 	"io"
 	"net/http"
+	"strings"
 	"time"
 
 	"github.com/eWloYW8/GraphWAN/internal/controltransport"
@@ -49,14 +50,51 @@ func tokenKey(token string) string {
 	sum := sha256.Sum256([]byte(token))
 	return "server-join/" + hex.EncodeToString(sum[:])
 }
+
+func expiredJoinKeys(db *store.Store, now time.Time) []string {
+	image, err := db.Export()
+	if err != nil {
+		return nil
+	}
+	var expired []string
+	for key, raw := range image.Records {
+		if !strings.HasPrefix(key, "server-join/") {
+			continue
+		}
+		var tok joinToken
+		if json.Unmarshal(raw, &tok) == nil && now.After(tok.Expires) {
+			expired = append(expired, key)
+		}
+	}
+	return expired
+}
+
+func sweepJoinKeys(records *store.Records, keys []string, now time.Time) {
+	for _, key := range keys {
+		raw := records.Get(key)
+		if raw == nil {
+			continue
+		}
+		var tok joinToken
+		if json.Unmarshal(raw, &tok) == nil && now.After(tok.Expires) {
+			_ = records.Delete(key)
+		}
+	}
+}
+
 func (r *Runtime) Invite() (string, error) {
 	rawToken := make([]byte, 32)
 	if _, err := rand.Read(rawToken); err != nil {
 		return "", err
 	}
+	now := time.Now()
+	expired := expiredJoinKeys(r.DB, now)
 	token := base64.RawURLEncoding.EncodeToString(rawToken)
-	raw, _ := json.Marshal(joinToken{Expires: time.Now().Add(time.Hour)})
-	if err := r.DB.WriteRecords(func(records *store.Records) error { return records.Put(tokenKey(token), raw) }); err != nil {
+	raw, _ := json.Marshal(joinToken{Expires: now.Add(time.Hour)})
+	if err := r.DB.WriteRecords(func(records *store.Records) error {
+		sweepJoinKeys(records, expired, now)
+		return records.Put(tokenKey(token), raw)
+	}); err != nil {
 		return "", err
 	}
 	state, err := r.DB.Read()
@@ -122,6 +160,8 @@ func (r *Runtime) RegisterJoin(mux *http.ServeMux, ca *pki.Authority) {
 			http.Error(w, "invalid server CSR", 400)
 			return
 		}
+		now := time.Now()
+		expired := expiredJoinKeys(r.DB, now)
 		for range 16 {
 			state, err := r.DB.Read()
 			if err != nil {
@@ -135,8 +175,13 @@ func (r *Runtime) RegisterJoin(mux *http.ServeMux, ca *pki.Authority) {
 				}
 				if saved.ID != "" {
 					if saved.ID == input.Server.ID && bytes.Equal(saved.PublicKey, pub) {
-						certificate = saved.Certificate
-						return errJoinReplay
+						for _, peer := range state.Servers {
+							if peer.ID == saved.ID && !peer.Revoked {
+								certificate = saved.Certificate
+								return errJoinReplay
+							}
+						}
+						return errors.New("server revoked")
 					}
 					return errors.New("invitation already used")
 				}
@@ -150,6 +195,7 @@ func (r *Runtime) RegisterJoin(mux *http.ServeMux, ca *pki.Authority) {
 						return errors.New("server identity conflicts with agent")
 					}
 				}
+				sweepJoinKeys(records, expired, now)
 				state.Servers = append(state.Servers, input.Server)
 				saved.ID = input.Server.ID
 				saved.PublicKey = pub

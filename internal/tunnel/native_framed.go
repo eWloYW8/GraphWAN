@@ -41,22 +41,27 @@ func (d *framedDevice) Configuration() Config {
 	return d.config
 }
 func (d *framedDevice) Read(raw []byte) (int, error) {
-	n, err := d.file.Read(d.readBuffer[:])
-	if err != nil {
-		return 0, err
+	for {
+		n, err := d.file.Read(d.readBuffer[:])
+		if err != nil {
+			return 0, err
+		}
+		if n == 0 {
+			return 0, io.ErrNoProgress
+		}
+		if n < 5 {
+			continue
+		}
+		family := binary.BigEndian.Uint32(d.readBuffer[:4])
+		version := d.readBuffer[4] >> 4
+		if (family != unix.AF_INET || version != 4) && (family != d.ipv6Family || version != 6) {
+			continue
+		}
+		if n-4 > len(raw) {
+			continue
+		}
+		return copy(raw, d.readBuffer[4:n]), nil
 	}
-	if n < 5 {
-		return 0, fmt.Errorf("invalid TUN frame length %d", n)
-	}
-	family := binary.BigEndian.Uint32(d.readBuffer[:4])
-	version := d.readBuffer[4] >> 4
-	if (family != unix.AF_INET || version != 4) && (family != d.ipv6Family || version != 6) {
-		return 0, errors.New("invalid TUN address family")
-	}
-	if n-4 > len(raw) {
-		return 0, io.ErrShortBuffer
-	}
-	return copy(raw, d.readBuffer[4:n]), nil
 }
 func (d *framedDevice) Write(raw []byte) (int, error) {
 	if len(raw) == 0 || len(raw) > model.MaxMTU {
